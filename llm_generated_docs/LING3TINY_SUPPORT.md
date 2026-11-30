@@ -125,7 +125,7 @@ context token、评分目标位置 257…511。运行时使用 FP32 CPU 层与 m
 tmpfs 的读取使用 `--expert-buffered-io`；例如：
 
 ```sh
-MODEL=/home/firefly/mnt/spark-test/Ling-3.0-tiny-QQQ-W4A8-Mixed-CT
+MODEL="$HOME/mnt/spark-test/Ling-3.0-tiny-QQQ-W4A8-Mixed-CT"
 /tmp/ling3tiny-target-20261022/release/open_rknpu2_lm_infer \
   --model "$MODEL" --expert-store /tmp/ling3tiny-expert-store-20261022 \
   --expert-buffered-io run --temp 0 --conversation -n 48 \
@@ -201,7 +201,7 @@ pp512→tg128 协议；未调优/已调优各跑两组，每组 1 次 warmup、3
 `results/ling-pp512-tg128-tuning-comparison.json`。
 
 复现调优和测速时，使用上一节命令的相同参数，将 `--no-tune` 替换为
-`--tune-cache /home/firefly/.cache/open_rknpu2_lm_infer/ling3tiny-20261022`。
+`--tune-cache "$HOME/.cache/open_rknpu2_lm_infer/ling3tiny-20261022"`。
 首次搜索使用 `tune --batches 1,128 --report results/ling-tune-1-128.json`；
 测速仍使用 `bench -p 0 -n 0 -pg 512,128 -r 3`。
 
