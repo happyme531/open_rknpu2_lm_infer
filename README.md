@@ -21,7 +21,7 @@
 - 🎯 **Better accuracy than the vendor SDK**: Advanced quantization algorithms reduce WikiText-2 perplexity by 2.17% for Qwen3-4B and 2.28% for MiniCPM5-2B compared with rknn-llm W8A8.
 - 🔓 **Fully open source**: Built on our high-performance, open-source RKNPU2 operator library, [`rknpu2_matmul_open`](https://github.com/happyme531/rknpu2_matmul_open/). The entire inference pipeline runs without proprietary vendor libraries, so you can study it, optimize it, and add support for new models.
 - 📦 **Mixed W4/W8 quantization**: A mix of 4-bit and 8-bit weights with dynamic 8-bit activations uses less memory than the vendor's W8A8 quantization. Weights are loaded on demand through mmap; Qwen3-4B reaches a peak RSS of approximately 3.9 GiB with a 4K context.
-- 🔀 **Multi-request concurrency**: Continuous batching and chunked prefill let the server combine work from concurrent text requests in one model step.
+- 🔀 **Multi-request concurrency**: Continuous batching with a shared paged KV pool, cross-request prefix reuse, lazy SSM checkpoints, and preemption/recompute lets the server combine work from concurrent text requests in one model step.
 - 🧠 **MoE with lower memory use**: Compatible MoE models can keep experts resident or stream packed expert weights from disk, with per-layer NPU caching and prefetching.
 - ⚡ **Speculative decoding**: Generate candidate tokens with Qwen3.5 MTP or a matching DFlash/DSpark draft model, then verify them with the target model.
 - 🧩 **Ready to use**: A single binary provides a CLI, a terminal chat TUI, and an OpenAI-compatible API, with support for streaming, thinking, function calling, and prefix caching.
@@ -218,11 +218,11 @@ Streaming mode requires `--expert-store`. The first startup prepares packed NPU 
 
 Single-slot serving reuses the previous request's prefix by default. Multi-slot serving reuses full pages from the shared KV pool by default. In either mode, `serve --no-cache-prompt` changes the server default. An OpenAI-compatible request can override it with `extra_body={"cache_prompt": True}` or `False`. The response reports the number of input tokens actually skipped in `usage.prompt_tokens_details.cached_tokens`.
 
-For SSM models in single-slot serving, `--ctx-checkpoints` sets the maximum number of state checkpoints (default: 32), and `--checkpoint-min-step` sets their minimum spacing (default: 8192 tokens). `--ctx-checkpoints 0` disables these state checkpoints.
+For SSM models, `--ctx-checkpoints` sets the maximum number of state checkpoints (default: 32 in single-slot serving, 8 lazy slots in parallel serving; `0` disables). In single-slot serving, `--checkpoint-min-step` sets their minimum spacing (default: 8192 tokens).
 
 ### Continuous Batching
 
-In the OpenAI-compatible API server, use `serve --parallel N` (or `-np N`, with `N > 1`) to enable fixed-slot continuous batching. Prefill and decode tokens from multiple concurrent requests are merged into the same NPU forward step to improve multi-client throughput:
+In the OpenAI-compatible API server, use `serve --parallel N` (or `-np N`, with `N > 1`) to enable paged continuous batching. Prefill and decode tokens from multiple concurrent requests are merged into the same NPU forward step to improve multi-client throughput:
 
 ```sh
 ./bin/open_rknpu2_lm_infer --model models/Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588 \
@@ -242,7 +242,7 @@ Continuous batching supports text requests for `qwen3`, `llama`, `granite`, `qwe
 
 Dense models reuse any matching chain of full KV pages. Qwen3.5 restores a recurrent checkpoint together with the exact KV pages from the same execution. The checkpoint can be reused while all those pages remain in the pool. `--ctx-checkpoints` limits the shared checkpoint slots (default 8 for parallel inference). Each slot is allocated on first capture and reused. Zero disables checkpoint capture and cross-request KV reuse for SSM models. The server saves checkpoints at shared branch points, the last full prompt page and full-page boundaries reached during decode. Every request evaluates at least its last input row for logits. Qwen3.5 TF32 prefill can give different results when the same input is split into different batch shapes.
 
-`/health` reports preemptions and replayed rows under `batch`, logical KV blocks and hybrid checkpoint usage under `batch_prefix`, and physical page allocations per IOMMU domain under `kv_pools`. Idle cached pages can be reclaimed immediately.
+`/health` reports preemptions, replayed rows, and KV-deferred admissions under `batch`, logical KV blocks and lazy hybrid checkpoint usage under `batch_prefix`, and physical page allocations per IOMMU domain under `kv_pools`. Idle cached pages can be reclaimed immediately.
 
 ### Speculative Decoding
 

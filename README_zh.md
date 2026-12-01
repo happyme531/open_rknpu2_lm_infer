@@ -21,7 +21,7 @@
 - 🎯 **比原厂更准**：采用先进的量化算法，Qwen3-4B 和 MiniCPM5-2B 的 WikiText-2 PPL 分别比 rknn-llm W8A8 低 2.17% 和 2.28%。
 - 🔓 **完全开源**：基于自研高性能开源 RKNPU2 算子库 [`rknpu2_matmul_open`](https://github.com/happyme531/rknpu2_matmul_open/)，整个推理流程无任何原厂闭源库依赖，可随意研究/优化/添加新模型支持。
 - 📦 **混合 W4/W8 量化**：4-bit/8-bit 权重配合 8-bit 动态激活的混合量化，相比原厂W8A8量化占用内存更低。权重 mmap 按需加载，Qwen3-4B 在 4K 上下文下峰值 RSS 约 3.9 GiB。
-- 🔀 **多请求并发**：连续批处理和分块预填充让服务在同一个模型步内推进多个文本请求。
+- 🔀 **多请求并发**：基于共享分页 KV 池的连续批处理支持分块预填充、跨请求前缀复用、按需分配的 SSM 检查点以及容量紧张时的抢占重算，可在同一个模型步内推进多个文本请求。
 - 🧠 **低内存运行 MoE**：兼容的 MoE 模型可选择专家常驻，或从磁盘流式加载打包后的专家权重，并使用逐层 NPU 缓存与预取。
 - ⚡ **投机解码**：使用 Qwen3.5 MTP 或匹配的 DFlash/DSpark 草稿模型生成候选 token，再由目标模型验证。
 - 🧩 **开箱即用**：一个二进制同时提供 CLI、终端聊天 TUI 和 OpenAI 兼容 API，支持流式输出、thinking、function calling 和前缀缓存。
@@ -215,11 +215,11 @@ EXPERT_STORE=/path/to/expert-store # 强烈建议使用m.2 pcie3.0 x4接口连�
 
 单槽服务默认复用上一个请求的前缀。多槽服务默认复用共享 KV 池中的完整页。两种模式都可以用 `serve --no-cache-prompt` 修改服务默认值，单个 OpenAI 兼容请求可用 `extra_body={"cache_prompt": True}` 或 `False` 覆盖它。`usage.prompt_tokens_details.cached_tokens` 返回实际跳过的输入 token 数。
 
-对于单槽服务中的 SSM 模型，`--ctx-checkpoints` 设置状态检查点数量上限（默认 32），`--checkpoint-min-step` 设置最小间距（默认 8192 token）。`--ctx-checkpoints 0` 只关闭这些状态检查点。
+对于 SSM 模型，`--ctx-checkpoints` 设置状态检查点数量上限（单槽服务默认 32，并发服务默认 8 槽按需分配，`0` 关闭）。单槽服务中，`--checkpoint-min-step` 设置最小间距（默认 8192 token）。
 
 ### 连续批处理
 
-在 OpenAI 兼容 API 服务中使用 `serve --parallel N`（或 `-np N`，`N > 1`）可启用固定槽位连续批处理。多个并发请求的 prefill 与 decode token 会合并到同一步 NPU 前向中执行，提升多客户端吞吐：
+在 OpenAI 兼容 API 服务中使用 `serve --parallel N`（或 `-np N`，`N > 1`）可启用分页连续批处理。多个并发请求的 prefill 与 decode token 会合并到同一步 NPU 前向中执行，提升多客户端吞吐：
 
 ```sh
 ./bin/open_rknpu2_lm_infer --model models/Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588 \
@@ -239,7 +239,7 @@ EXPERT_STORE=/path/to/expert-store # 强烈建议使用m.2 pcie3.0 x4接口连�
 
 Dense 可复用从开头连续匹配的完整 KV 页。Qwen3.5 将循环状态和同一次执行产生的 KV 页一起恢复；这些页全部驻留在池中时，该检查点才可复用。`--ctx-checkpoints` 限制共享检查点槽数，并发默认 8 槽。各槽在首次抓拍时分配，之后复用。设为 0 会关闭 SSM 模型的检查点和跨请求 KV 复用。服务会在共享分叉点、prompt 的最后一个满页及 decode 跨过的整页边界保存检查点。每个请求至少计算最后一行输入以取得 logits。Qwen3.5 的 TF32 prefill 在不同分块形状下可能得到不同数值。
 
-`/health` 的 `batch` 提供抢占次数与重算行数，`batch_prefix` 提供逻辑 KV 块与混合模型检查点的使用情况，`kv_pools` 显示各 IOMMU 域的物理页分配情况。空闲缓存页可立即回收。
+`/health` 的 `batch` 提供抢占次数、重算行数与 KV 延迟准入计数，`batch_prefix` 提供逻辑 KV 块与混合模型按需检查点的使用情况，`kv_pools` 显示各 IOMMU 域的物理页分配情况。空闲缓存页可立即回收。
 
 ### 投机解码
 

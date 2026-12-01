@@ -17,7 +17,7 @@ CLI 和 HTTP 默认生成上限均为 `2048`（CLI `--n-predict`，HTTP `max_tok
 
 `usage.prompt_tokens_details.cached_tokens` 记录当前请求实际复用的 KV 前缀。发生 context 超限时在排队前返回 400。关闭流式连接会取消对应推理。
 
-`serve --parallel N`（或 `serve -np N`）在 `N > 1` 时启用连续批处理。`--ubatch-size` 是单步 decode 和 prefill 共用的 token 预算，要求 `N ≤ ubatch-size ≤ 256`。活跃槽位用完后，请求进入无上限的等待队列，`GET /health` 的 `waiting` 字段显示排队数。单请求引擎的等待队列容量为 4，队列满时返回 503。
+`serve --parallel N`（或 `serve -np N`）在 `N > 1` 时启用基于共享分页 KV 池的连续批处理，支持跨请求前缀复用、按需分配的 SSM 检查点（`--ctx-checkpoints`，默认 8 槽）以及容量紧张时的抢占重算。`--ubatch-size` 是单步 decode 和 prefill 共用的 token 预算，要求 `N ≤ ubatch-size ≤ 256`。活跃槽位用完后，请求进入无上限的等待队列，`GET /health` 返回 `waiting` 以及 `batch`、`batch_prefix`、`kv_pools` 等诊断字段。单请求引擎的等待队列容量为 4，队列满时返回 503。
 
 服务约每秒在 stderr 分别报告 `Prefill batch` 和 `Decode batch`，显示实际墙钟窗口内的全服务 token 数和吞吐量（tok/s），以及采样时的运行槽位和排队请求数。Prefill 吞吐只计算新执行的提示词 token，另列复用的前缀 token。首个输出使用 prefill logits，Decode 从之后的目标模型步开始计数。有投机轮次的窗口还会报告提议和接受的草稿数、接受率以及每轮平均接受草稿数。窗口内没有已完成工作时，日志分别显示无已完成模型工作、活跃槽均被输出阻塞，或只有排队请求。服务转入空闲后打印一次状态。
 
@@ -55,4 +55,4 @@ CLI 和 HTTP 默认生成上限均为 `2048`（CLI `--n-predict`，HTTP `max_tok
 
 当前单请求 `n=1`。不支持批量 prompt、logprobs、logit_bias、JSON/grammar 约束、strict schemas、required/指定函数、启用工具时的 `parallel_tool_calls:false`、旧版 functions/function_call、图像/音频、embeddings 或 Responses API。影响生成语义的这些参数返回400；损坏 JSON 同样返回标准 error envelope。工具块截断或 JSON 无效时保留为普通文本。
 
-HTTP 服务与模型实例顺序调度，多个客户端共享一个模型和一个当前前缀缓存。缓存不是按用户保存的会话存储；客户端需要提交完整消息历史。
+单槽模式下多个客户端共享一个模型实例和最近一次的前缀缓存；`--parallel > 1` 并发模式下共享分页 KV 池与按需检查点池。缓存不是按用户保存的会话存储；客户端需要提交完整消息历史。
