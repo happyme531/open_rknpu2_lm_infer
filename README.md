@@ -216,9 +216,9 @@ Streaming mode requires `--expert-store`. The first startup prepares packed NPU 
 
 ### Prefix Caching
 
-Prompt prefix reuse is independent of the disk expert store and NPU expert cache. The server enables prefix caching by default. Disable it server-wide with `serve --no-cache-prompt`, or for an individual OpenAI-compatible request with `extra_body={"cache_prompt": False}`. The number of reused tokens is returned in `usage.prompt_tokens_details.cached_tokens`.
+Single-slot serving reuses the previous request's prefix by default. Multi-slot serving reuses full pages from the shared KV pool by default. In either mode, `serve --no-cache-prompt` changes the server default. An OpenAI-compatible request can override it with `extra_body={"cache_prompt": True}` or `False`. The response reports the number of input tokens actually skipped in `usage.prompt_tokens_details.cached_tokens`.
 
-For models with SSM layers, `--ctx-checkpoints` sets the maximum number of state checkpoints (default: 32), and `--checkpoint-min-step` sets their minimum spacing (default: 8192 tokens). `--ctx-checkpoints 0` disables these state checkpoints while leaving the server's prompt cache enabled.
+For SSM models in single-slot serving, `--ctx-checkpoints` sets the maximum number of state checkpoints (default: 32), and `--checkpoint-min-step` sets their minimum spacing (default: 8192 tokens). `--ctx-checkpoints 0` disables these state checkpoints.
 
 ### Continuous Batching
 
@@ -236,7 +236,13 @@ You can combine the same options with `--tune-cache` to pre-tune the reachable b
   --ctx-size 4096 --parallel 4
 ```
 
-Continuous batching supports text requests for `qwen3`, `llama`, `granite`, `qwen3_5`, and `qwen3_5_moe` models. It requires `--prefill-ubatches 1` and `--spec-type none` and reserves `--ctx-size` tokens of KV capacity per slot. Use single-request mode for prompt prefix reuse. Concurrent callers can enforce their own request limits.
+Continuous batching supports text requests for `qwen3`, `llama`, `granite`, `qwen3_5`, and `qwen3_5_moe` models. It requires `--prefill-ubatches 1` and `--spec-type none`. Each step can combine multiple prefills with ready decode tokens. Admission checks that the full prompt or replay history fits alongside the known inputs of active requests, accounting for shared pages. Slots draw KV pages as they advance. Under pressure, the scheduler releases a recently admitted sequence and later replays its history to continue the same output stream.
+
+`--ctx-size` limits each request's prompt plus requested completion. The shared pool defaults to `ctx-size × parallel`, rounded up to a whole page. Set `--kv-pool-tokens` to a positive multiple of `--attention-tile` (128, 256 or 512 tokens, default 128) to change its capacity. For a pool smaller than the context limit, the prompt must leave room for at least one more token. The completion is capped at the remaining pool capacity and reports `finish_reason="length"` when it reaches that limit.
+
+Dense models reuse any matching chain of full KV pages. Qwen3.5 restores a recurrent checkpoint together with the exact KV pages from the same execution. The checkpoint can be reused while all those pages remain in the pool. `--ctx-checkpoints` limits the shared checkpoint slots (default 8 for parallel inference). Each slot is allocated on first capture and reused. Zero disables checkpoint capture and cross-request KV reuse for SSM models. The server saves checkpoints at shared branch points, the last full prompt page and full-page boundaries reached during decode. Every request evaluates at least its last input row for logits. Qwen3.5 TF32 prefill can give different results when the same input is split into different batch shapes.
+
+`/health` reports preemptions and replayed rows under `batch`, logical KV blocks and hybrid checkpoint usage under `batch_prefix`, and physical page allocations per IOMMU domain under `kv_pools`. Idle cached pages can be reclaimed immediately.
 
 ### Speculative Decoding
 

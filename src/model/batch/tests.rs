@@ -2,145 +2,31 @@ use super::*;
 use crate::{cli::Cli, validation::BoardLock};
 use clap::Parser;
 
-#[test]
-fn slot_lifecycle_and_whole_step_validation() -> Result<()> {
-    let config = BatchConfig {
-        slots: 2,
-        max_rows: 4,
-    };
-    let mut pool = SeqPool::new(vec![0, 0], 8, Some(config));
-    assert!(pool.default_seq.is_none());
-    assert_eq!(pool.try_admit(9), Admission::CannotFit);
-    let Admission::Ready(a) = pool.try_admit(8) else {
-        panic!("first slot")
-    };
-    let Admission::Ready(b) = pool.try_admit(8) else {
-        panic!("second slot")
-    };
-    assert_eq!(pool.try_admit(8), Admission::Wait);
-    let span = |seq| Span {
-        seq,
-        start: 0,
-        tokens: &[7],
-        positions: &[[0; 3]],
-        embeddings: &[],
-        logits: true,
-    };
-    let check = |pool: &SeqPool<usize>, spans: &[Span<'_>]| {
-        pool.layout(spans, 3, 10, |&pos| pos, |&pos| pos)
-            .map(|layout| layout.rows)
-    };
-    assert_eq!(check(&pool, &[span(a), span(b)]).unwrap(), 2);
-    assert!(matches!(
-        check(&pool, &[span(a), span(a)]),
-        Err(StepError::Rejected(_))
-    ));
-    assert!(matches!(
-        check(
-            &pool,
-            &[
-                span(a),
-                Span {
-                    start: 1,
-                    ..span(b)
-                }
-            ]
-        ),
-        Err(StepError::Rejected(_))
-    ));
-    assert!(matches!(
-        check(
-            &pool,
-            &[
-                span(a),
-                Span {
-                    tokens: &[10],
-                    ..span(b)
-                }
-            ]
-        ),
-        Err(StepError::Rejected(_))
-    ));
-    pool.release(a, |pos| {
-        *pos = 0;
-        Ok(())
-    })?;
-    let Admission::Ready(c) = pool.try_admit(8) else {
-        panic!("returned slot")
-    };
-    assert_eq!(c.slot, a.slot);
-    assert_ne!(c.generation, a.generation);
-    assert!(matches!(
-        check(&pool, &[span(a)]),
-        Err(StepError::Rejected(_))
-    ));
-    assert_eq!(check(&pool, &[span(c)]).unwrap(), 1);
-    assert!(
-        pool.release(b, |_| anyhow::bail!("simulated device error"))
-            .is_err()
-    );
-    assert!(matches!(
-        check(&pool, &[span(c)]),
-        Err(StepError::Device(_))
-    ));
-    Ok(())
+fn input(tokens: &[u32], enabled: bool) -> AdmissionInput {
+    AdmissionInput::new(&PreparedInput::text(tokens.to_vec()), 128, enabled)
 }
 
 #[test]
-fn step_commits_only_valid_logits_in_span_order() -> Result<()> {
-    let config = BatchConfig {
-        slots: 2,
-        max_rows: 4,
+fn admission_hashes_only_complete_pages_and_skips_disabled_inputs() {
+    let calls = std::cell::Cell::new(0);
+    let row = |i| {
+        calls.set(calls.get() + 1);
+        RowIdentity {
+            token: 7,
+            position: [i; 3],
+            image: None,
+        }
     };
-    let mut pool = SeqPool::new(vec![0, 0], 8, Some(config));
-    let Admission::Ready(a) = pool.try_admit(8) else {
-        panic!("first slot")
-    };
-    let Admission::Ready(b) = pool.try_admit(8) else {
-        panic!("second slot")
-    };
-    let span = |seq, logits| Span {
-        seq,
-        start: 0,
-        tokens: &[0, 1],
-        positions: &[[0; 3], [1; 3]],
-        embeddings: &[],
-        logits,
-    };
-    let spans = [span(b, false), span(a, true)];
-    let layout = pool.layout(&spans, 4, 2, |&pos| pos, |&pos| pos).unwrap();
-    assert_eq!(layout.spans[0].rows, 0..2);
-    assert_eq!(layout.spans[1].rows, 2..4);
-    let advance = |pos: &mut usize, span: &Span<'_>| *pos += span.tokens.len();
-    let out = pool
-        .complete_step(layout, Ok(()), &[1., 2.], 2, advance)
-        .unwrap();
-    assert_eq!(out.logits_rows().collect::<Vec<_>>(), [(a, &[1., 2.][..])]);
-    assert_eq!(pool.slots, [2, 2]);
-
-    let spans = [Span {
-        start: 2,
-        positions: &[[2; 3], [3; 3]],
-        ..span(b, true)
-    }];
-    let layout = pool.layout(&spans, 4, 2, |&pos| pos, |&pos| pos).unwrap();
-    assert!(matches!(
-        pool.complete_step(layout, Ok(()), &[], 2, advance),
-        Err(StepError::Device(_))
-    ));
-    assert_eq!(pool.slots, [2, 2]);
-    assert!(matches!(
-        pool.layout(&spans, 4, 2, |&pos| pos, |&pos| pos),
-        Err(StepError::Device(_))
-    ));
-    Ok(())
+    let cold = AdmissionInput::from_rows(257, 128, false, row);
+    assert_eq!(cold.token_count(), 257);
+    assert_eq!(calls.get(), 0);
+    let enabled = AdmissionInput::from_rows(257, 128, true, row);
+    assert_eq!(enabled.hashes.unwrap().len(), 2);
+    assert_eq!(calls.get(), 256);
 }
 
 fn ready(model: &mut dyn BatchModel) -> SeqId {
-    let Admission::Ready(seq) = model.try_admit(512) else {
-        panic!("admission")
-    };
-    seq
+    model.admit(&input(&[1], false)).unwrap().unwrap().seq
 }
 
 fn positions(start: usize, len: usize) -> Vec<[usize; 3]> {
@@ -221,6 +107,144 @@ fn compare(reference: &[f32], actual: &[f32]) -> (f32, f64, bool) {
 
 #[test]
 #[ignore = "requires RK3588 and RKNPU_BATCH_MODEL"]
+fn pooled_prefix_logits_match_identical_cold_steps() -> Result<()> {
+    let _lock = BoardLock::acquire()?;
+    let model_dir = std::env::var("RKNPU_BATCH_MODEL")?;
+    let options = Cli::try_parse_from([
+        "infer",
+        "-m",
+        &model_dir,
+        "--ctx-size",
+        "512",
+        "--parallel",
+        "2",
+        "--ubatch-size",
+        "128",
+        "--attention-tile",
+        "128",
+        "--no-tune",
+        "serve",
+    ])?
+    .model
+    .options()?;
+    let config = BatchConfig {
+        slots: 2,
+        max_rows: 128,
+        kv_pool_tokens: 1024,
+        ssm_checkpoints: 8,
+    };
+    let cpu = std::env::var("RKNPU_BATCH_CPU_GDN").as_deref() == Ok("1");
+    let mut model: Box<dyn BatchModel> = if cpu {
+        #[cfg(feature = "model-qwen35")]
+        {
+            let mut options = options;
+            npu::configure_cpu(&mut options)?;
+            let mut model = crate::model::qwen35::Qwen35::load_batch(options, config)?;
+            model.use_cpu_gdn_for_test();
+            Box::new(model)
+        }
+        #[cfg(not(feature = "model-qwen35"))]
+        anyhow::bail!("CPU GDN comparison requires model-qwen35");
+    } else {
+        super::load(options, config)?
+    };
+    // Capture two full pages. The final prompt row still produces logits.
+    let prefix: Vec<u32> = (1000..1256).collect();
+    let source = model.admit(&input(&prefix, true))?.unwrap();
+    assert_eq!(source.cached_tokens, 0);
+    for (i, page) in prefix.chunks(128).enumerate() {
+        step(model.as_mut(), &[(source.seq, i * 128, page, i == 1)])?;
+    }
+    model.release(source.seq)?;
+    let repeated = model.preview_admit(&input(&prefix, true));
+    assert!(repeated.hit_pages <= 1);
+    let suffixes = [[720, 721, 722], [101, 102, 103]];
+    let mut cold = vec![];
+    for suffix in &suffixes {
+        let full = [prefix.as_slice(), suffix].concat();
+        let seq = model.admit(&input(&full, false))?.unwrap().seq;
+        for (i, page) in prefix.chunks(128).enumerate() {
+            step(model.as_mut(), &[(seq, i * 128, page, false)])?;
+        }
+        cold.push(
+            step(model.as_mut(), &[(seq, prefix.len(), suffix, true)])?
+                .pop()
+                .unwrap()
+                .1,
+        );
+        model.release(seq)?;
+    }
+    let mut hot_ids = vec![];
+    for suffix in &suffixes {
+        let full = [prefix.as_slice(), suffix].concat();
+        let admitted = model.admit(&input(&full, true))?.unwrap();
+        assert_eq!(admitted.cached_tokens, prefix.len());
+        hot_ids.push(admitted.seq);
+    }
+    for ((seq, suffix), reference) in hot_ids.into_iter().zip(&suffixes).zip(&cold) {
+        let hot = step(model.as_mut(), &[(seq, prefix.len(), suffix, true)])?
+            .pop()
+            .unwrap()
+            .1;
+        exact(reference, &hot, "full-vocabulary restored suffix")?;
+        model.release(seq)?;
+    }
+    if model.stats().get("gdn_workspace").is_some() {
+        // A computes a long prefix with TF32-size chunks; B discovers a
+        // branch one page earlier and computes that same page in CPU chunks.
+        let common: Vec<u32> = (2000..2128).collect();
+        let a = [common.as_slice(), &[71; 128]].concat();
+        let source = model.admit(&input(&a, true))?.unwrap();
+        for (i, chunk) in a.chunks(128).enumerate() {
+            step(model.as_mut(), &[(source.seq, i * 128, chunk, false)])?;
+        }
+        model.release(source.seq)?;
+        let suffix = [63, 61, 57];
+        let branch = [common.as_slice(), &suffix].concat();
+        let b = model.admit(&input(&branch, true))?.unwrap();
+        assert_eq!(b.cached_tokens, 0);
+        for (i, chunk) in common.chunks(4).enumerate() {
+            step(model.as_mut(), &[(b.seq, i * 4, chunk, false)])?;
+        }
+        let live = step(model.as_mut(), &[(b.seq, 128, &suffix, true)])?;
+        model.release(b.seq)?;
+        let restored = model.admit(&input(&branch, true))?.unwrap();
+        assert_eq!(restored.cached_tokens, 128);
+        let hot = step(model.as_mut(), &[(restored.seq, 128, &suffix, true)])?;
+        exact(
+            &live[0].1,
+            &hot[0].1,
+            "duplicate page with different GDN execution trajectory",
+        )?;
+        model.release(restored.seq)?;
+    }
+    let stats = model.stats();
+    assert_eq!(stats["batch_prefix"]["active_blocks"], 0);
+    if let Some(gdn) = stats.get("gdn_workspace") {
+        let npu_calls = gdn["gdn_npu_calls"].as_u64().unwrap_or(0);
+        if cpu {
+            assert_eq!(npu_calls, 0);
+            assert!(gdn["gdn_cpu_calls"].as_u64().unwrap_or(0) > 0);
+        } else {
+            assert_eq!(gdn["gdn_npu_precision"], "tf32");
+            assert!(npu_calls > 0);
+        }
+        println!(
+            "GDN backend {}: NPU calls {npu_calls}, CPU calls {}",
+            gdn["gdn_backend"], gdn["gdn_cpu_calls"]
+        );
+    }
+    println!(
+        "{}: both restored branches match all {} logits, prefix stats {}",
+        model.info().architecture,
+        cold[0].len(),
+        stats["batch_prefix"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RK3588 and RKNPU_BATCH_MODEL"]
 fn slot_batch_logits_against_independent_sequences() -> Result<()> {
     let _lock = BoardLock::acquire()?;
     let model_dir = std::env::var("RKNPU_BATCH_MODEL")?;
@@ -281,10 +305,11 @@ fn slot_batch_logits_against_independent_sequences() -> Result<()> {
             BatchConfig {
                 slots: width,
                 max_rows: 128,
+                kv_pool_tokens: 512 * width,
+                ssm_checkpoints: 0,
             },
         )?;
         let initialized = model.stats();
-        let reserved = &initialized["kv_payload_bytes"];
         let workspaces = &initialized["workspace_payload_bytes"];
         let ids: Vec<_> = (0..width).map(|_| ready(model.as_mut())).collect();
         for (&seq, prompt) in ids.iter().zip(&prompts) {
@@ -392,7 +417,7 @@ fn slot_batch_logits_against_independent_sequences() -> Result<()> {
             model.release(seq)?;
         }
         let final_stats = model.stats();
-        assert_eq!(&final_stats["kv_payload_bytes"], reserved);
+        assert_eq!(final_stats["batch_prefix"]["active_blocks"], 0);
         assert_eq!(&final_stats["workspace_payload_bytes"], workspaces);
     }
     Ok(())

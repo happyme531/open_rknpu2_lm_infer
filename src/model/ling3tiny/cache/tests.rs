@@ -96,6 +96,36 @@ fn ling_prefix_restore_matches_replay_and_preserves_kda_convolution_and_mla() ->
     let mut model = Ling3Tiny::load(options)?;
     let cancel = AtomicBool::new(false);
     let mut input = PreparedInput::text((0..600).map(|i| ((i * 17 + 31) % 128) as u32).collect());
+    // Replay the next token from a page-aligned KDA checkpoint while keeping
+    // the matching MLA prefix resident. Both restore paths must reproduce logits.
+    {
+        use crate::model::batch::{BlockHash, runtime::Checkpoints, ssm_pool::SsmCheckpointPool};
+        let hash = BlockHash([7; 32]);
+        let mut pool = SsmCheckpointPool::new(&model, 1)?;
+        for shared in [false, true] {
+            model.reset()?;
+            model.reserve(129)?;
+            model.forward(&input.tokens[..128])?;
+            let expected_state = state(&model);
+            pool.capture(&model, &[hash], shared, None, || Ok(vec![]))?;
+            let next = model.forward(&[42])?.to_vec();
+            for layer in &mut model.layers {
+                layer.mixer.truncate_mla(128)?;
+            }
+            pool.restore(&mut model, hash)?;
+            assert_eq!(model.position, 128);
+            assert!(state(&model) == expected_state);
+            exact(model.forward(&[42])?, &next);
+        }
+        let stats = pool.stats().unwrap();
+        assert_eq!(stats["total_slots"], 1);
+        assert_eq!(stats["zero_copy_hits"], 1);
+        assert_eq!(stats["copy_hits"], 1);
+        eprintln!(
+            "Ling shared SSM pool: exclusive and shared KDA/three-convolution restore matched full logits at row 129"
+        );
+        model.reset()?;
+    }
     input.user_starts = vec![20, 350];
     assert!(model.uses_user_boundaries());
     let prepared = model.prepare_prepared(&input, 0)?;

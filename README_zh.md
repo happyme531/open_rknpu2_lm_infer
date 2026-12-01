@@ -213,9 +213,9 @@ EXPERT_STORE=/path/to/expert-store # 强烈建议使用m.2 pcie3.0 x4接口连�
 
 ### 前缀缓存
 
-Prompt 前缀复用独立于磁盘专家库和 NPU 专家缓存。服务默认启用前缀缓存；可用 `serve --no-cache-prompt` 对服务关闭，或在单个 OpenAI 兼容请求中设置 `extra_body={"cache_prompt": False}`。实际复用的 token 数在 `usage.prompt_tokens_details.cached_tokens` 中返回。
+单槽服务默认复用上一个请求的前缀。多槽服务默认复用共享 KV 池中的完整页。两种模式都可以用 `serve --no-cache-prompt` 修改服务默认值，单个 OpenAI 兼容请求可用 `extra_body={"cache_prompt": True}` 或 `False` 覆盖它。`usage.prompt_tokens_details.cached_tokens` 返回实际跳过的输入 token 数。
 
-对于含SSM层的模型，`--ctx-checkpoints` 设置状态检查点数量上限（默认 32），`--checkpoint-min-step` 设置最小间距（默认 8192 token）。`--ctx-checkpoints 0` 只关闭这些状态检查点，不会关闭服务的整个 prompt 缓存。
+对于单槽服务中的 SSM 模型，`--ctx-checkpoints` 设置状态检查点数量上限（默认 32），`--checkpoint-min-step` 设置最小间距（默认 8192 token）。`--ctx-checkpoints 0` 只关闭这些状态检查点。
 
 ### 连续批处理
 
@@ -233,7 +233,13 @@ Prompt 前缀复用独立于磁盘专家库和 NPU 专家缓存。服务默认�
   --ctx-size 4096 --parallel 4
 ```
 
-连续批处理支持 `qwen3`、`llama`、`granite`、`qwen3_5` 和 `qwen3_5_moe` 模型的文本请求。该模式要求 `--prefill-ubatches 1` 和 `--spec-type none`，每个槽位按 `--ctx-size` 预留 KV 容量。需要 prompt 前缀复用时使用单请求模式。并发请求额度可在调用端控制。
+连续批处理支持 `qwen3`、`llama`、`granite`、`qwen3_5` 和 `qwen3_5_moe` 模型的文本请求，要求 `--prefill-ubatches 1` 和 `--spec-type none`。每步可合并多个 prefill 和就绪的 decode token。准入时按共享页的实际占用，检查池能否同时容纳活跃请求的已知输入和待入槽请求的完整 prompt 或重放历史。各槽随执行进度借用 KV 页。容量紧张时，调度器释放最近入槽的请求之一，随后重放其历史，接着向同一条流输出。
+
+`--ctx-size` 限制单个请求的 prompt 与所请求生成长度之和。共享 KV 池容量默认为 `ctx-size × parallel` 向上对齐到整页。可用 `--kv-pool-tokens` 显式指定容量，取值须为页长的正整数倍。页长由 `--attention-tile` 指定，支持 128、256、512 token，默认 128。如果池容量小于上下文上限，prompt 必须至少留出一个 token 的空间。生成达到池剩余容量时，以 `finish_reason="length"` 正常结束。
+
+Dense 可复用从开头连续匹配的完整 KV 页。Qwen3.5 将循环状态和同一次执行产生的 KV 页一起恢复；这些页全部驻留在池中时，该检查点才可复用。`--ctx-checkpoints` 限制共享检查点槽数，并发默认 8 槽。各槽在首次抓拍时分配，之后复用。设为 0 会关闭 SSM 模型的检查点和跨请求 KV 复用。服务会在共享分叉点、prompt 的最后一个满页及 decode 跨过的整页边界保存检查点。每个请求至少计算最后一行输入以取得 logits。Qwen3.5 的 TF32 prefill 在不同分块形状下可能得到不同数值。
+
+`/health` 的 `batch` 提供抢占次数与重算行数，`batch_prefix` 提供逻辑 KV 块与混合模型检查点的使用情况，`kv_pools` 显示各 IOMMU 域的物理页分配情况。空闲缓存页可立即回收。
 
 ### 投机解码
 

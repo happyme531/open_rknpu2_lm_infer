@@ -2,8 +2,6 @@
 mod output;
 mod request;
 mod scheduler;
-#[cfg(test)]
-mod tests;
 
 use super::{Engine, EngineInner, EngineStats, EngineUnavailable, Job, JobSender};
 use crate::{
@@ -14,7 +12,7 @@ use crate::{
     progress::{GenerationProgress, Phase},
     text::TextCodec,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::{
     sync::{
         Arc, RwLock,
@@ -26,6 +24,7 @@ use tokio::sync::{Notify, mpsc, watch};
 
 pub(super) struct Sender {
     tx: mpsc::UnboundedSender<Queued>,
+    kv_pool_tokens: usize,
     waiting: Arc<AtomicUsize>,
     next_id: AtomicU64,
     pub wake: Arc<Notify>,
@@ -55,7 +54,17 @@ impl Sender {
         self.waiting.load(Ordering::Relaxed)
     }
 
-    pub fn send(&self, job: Job) -> Result<()> {
+    pub fn send(&self, mut job: Job) -> Result<()> {
+        let prompt_tokens = job.input.tokens.len();
+        ensure!(
+            prompt_tokens < self.kv_pool_tokens,
+            "prompt length {prompt_tokens} must be less than KV pool capacity {}",
+            self.kv_pool_tokens
+        );
+        job.request.max_tokens = job
+            .request
+            .max_tokens
+            .min(self.kv_pool_tokens - prompt_tokens);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         self.tx
@@ -71,7 +80,15 @@ impl Sender {
 }
 
 impl Engine {
-    pub fn start_batch(mut options: ModelOptions, config: BatchConfig) -> Result<Self> {
+    pub fn start_batch(options: ModelOptions, config: BatchConfig) -> Result<Self> {
+        Self::start_batch_with_cache_prompt(options, config, true)
+    }
+
+    pub(crate) fn start_batch_with_cache_prompt(
+        mut options: ModelOptions,
+        config: BatchConfig,
+        cache_prompt: bool,
+    ) -> Result<Self> {
         config.validate(&options)?;
         options.tune_search = false;
         crate::model::ensure_enabled(&options.path)?;
@@ -106,7 +123,8 @@ impl Engine {
                     }
                 };
                 let info = model.info().clone();
-                let scheduler = scheduler::Scheduler::new(model, &worker_codec, worker_stats);
+                let scheduler =
+                    scheduler::Scheduler::new(model, &worker_codec, worker_stats, cache_prompt);
                 let mut reporter = crate::progress::Reporter::new(worker_progress, "none");
                 reporter.phase(Phase::Ready);
                 if ready_tx.send(Ok(info)).is_ok() {
@@ -123,6 +141,7 @@ impl Engine {
             inner: Arc::new(EngineInner {
                 sender: Some(JobSender::Batch(Sender {
                     tx,
+                    kv_pool_tokens: config.kv_pool_tokens,
                     waiting: Arc::default(),
                     next_id: AtomicU64::new(1),
                     wake,

@@ -9,13 +9,13 @@ use crate::ops::norm;
 use crate::{
     model::{
         LanguageModel, ModelInfo, ModelOptions, PreparedPrefill,
-        batch::SeqPool,
+        batch::runtime::SeqPool,
         checkpoint::{QuantLoader, Tensor, TensorStore},
         cpu::Cpu,
         dflash::DFlash,
         workspace::{PrefillPlan, Targets, Workspaces},
     },
-    npu::{Attention, Backend},
+    npu::Backend,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -26,22 +26,19 @@ use std::{
     time::Instant,
 };
 
-pub(super) struct SeqState {
-    pub mixers: crate::model::pipeline::Layers<LayerSeqState>,
-    pub position: usize,
-    pub next_rope_position: usize,
-    pub reserved: usize,
+pub(in crate::model) struct SeqState {
+    pub(super) mixers: crate::model::pipeline::Layers<LayerSeqState>,
+    pub(super) position: usize,
+    pub(super) next_rope_position: usize,
+    pub(super) reserved: usize,
 }
 
 impl SeqState {
-    pub(super) fn reset(
-        &mut self,
-        reset_attention: impl Fn(&Attention) -> Result<()>,
-    ) -> Result<()> {
+    pub(super) fn reset(&mut self) -> Result<()> {
         for mixer in self.mixers.iter_mut() {
             match mixer {
                 LayerSeqState::Recurrent(state) => state.reset(),
-                LayerSeqState::Attention(cache) => reset_attention(cache)?,
+                LayerSeqState::Attention(cache) => cache.reset()?,
             }
         }
         self.position = 0;
@@ -78,7 +75,8 @@ pub struct Qwen35 {
     pub(super) loader: Arc<QuantLoader>,
     pub(super) backends: Vec<Backend>,
     pub(super) weights: Weights,
-    pub(super) sequences: SeqPool<SeqState>,
+    pub(super) sequences:
+        SeqPool<SeqState, crate::model::batch::ssm_pool::SsmCheckpointPool<SeqState>>,
     pub(super) work: Buffers,
     pub(super) secondary: Option<crate::npu::ExecutionLane>,
     pub(super) secondary_work: Option<Buffers>,
@@ -377,7 +375,7 @@ impl LanguageModel for Qwen35 {
         if let Some(paging) = &self.weights.paging {
             paging.reset();
         }
-        self.sequences.single_mut().reset(Attention::reset)?;
+        self.sequences.single_mut().reset()?;
         self.workspaces.reset();
         self.round = None;
         self.features.reset();

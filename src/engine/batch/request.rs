@@ -1,30 +1,40 @@
 use super::{Queued, WaitingCount, output::Outbox};
 use crate::{
-    engine::{GeneratedText, GenerationEvent, GenerationRequest, GenerationResult, Job},
+    engine::{GeneratedText, GenerationEvent, GenerationResult, Job},
     input::PreparedInput,
     model::{
         ModelInfo,
-        batch::{SeqId, Span},
+        batch::{AdmissionInput, AdmittedSlot, BatchModel, SeqId, Span},
     },
-    sampling::Sampler,
+    sampling::{Sampler, SamplingParams},
     text::TextCodec,
 };
 use anyhow::Result;
 use serde_json::json;
-use std::{sync::Arc, time::Instant};
+use std::{
+    cell::OnceCell,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 use tokio::sync::Notify;
 
-pub(super) struct Waiting {
-    id: u64,
-    input: PreparedInput,
-    request: GenerationRequest,
+pub(super) struct NewRequest {
+    pub id: u64,
+    pub input: PreparedInput,
+    sampling: SamplingParams,
+    max_tokens: usize,
+    stop: Vec<String>,
+    cache_prompt: Option<bool>,
     preserve_tool_markers: bool,
     queued: Instant,
     pub outbox: Outbox,
     _waiting: WaitingCount,
 }
 
-impl Waiting {
+impl NewRequest {
     pub fn new(queued: Queued, wake: Arc<Notify>) -> Self {
         let Queued { id, job, waiting } = queued;
         let Job {
@@ -38,7 +48,10 @@ impl Waiting {
         Self {
             id,
             input,
-            request,
+            sampling: request.sampling,
+            max_tokens: request.max_tokens,
+            stop: request.stop,
+            cache_prompt: request.cache_prompt,
             preserve_tool_markers,
             queued,
             outbox: Outbox::new(events, cancel, wake),
@@ -46,22 +59,18 @@ impl Waiting {
         }
     }
 
-    pub fn total_tokens(&self) -> usize {
-        self.input.tokens.len() + self.request.max_tokens
-    }
-
-    pub fn admit<'a>(
+    fn start<'a>(
         self,
-        seq: SeqId,
         codec: &'a TextCodec,
         info: &ModelInfo,
+        cache_enabled: bool,
     ) -> std::result::Result<Request<'a>, Outbox> {
-        let sampler = Sampler::new(self.request.sampling, info.vocab_size, &self.input.tokens);
+        let sampler = Sampler::new(self.sampling, info.vocab_size, &self.input.tokens);
         let output = GeneratedText::new(
             codec,
             self.preserve_tool_markers,
-            self.request.max_tokens,
-            self.request.stop,
+            self.max_tokens,
+            self.stop,
         );
         let (sampler, output) = match sampler.and_then(|sampler| Ok((sampler, output?))) {
             Ok(pair) => pair,
@@ -73,7 +82,10 @@ impl Waiting {
         };
         Ok(Request {
             id: self.id,
-            seq,
+            seq: None,
+            prompt_len: self.input.tokens.len(),
+            waiting_count: self._waiting.0.clone(),
+            cache_enabled,
             input: self.input,
             queued: self.queued,
             admitted: Instant::now(),
@@ -81,7 +93,10 @@ impl Waiting {
             sampler,
             output,
             position: 0,
-            pending: None,
+            cached_tokens: 0,
+            next_capture_at: None,
+            replay_until: 0,
+            last_admitted: Instant::now(),
             ttft_ms: None,
             last_emit: None,
             itl_ms: Vec::new(),
@@ -92,22 +107,114 @@ impl Waiting {
     }
 }
 
-struct Pending {
-    token: [u32; 1],
-    position: [[usize; 3]; 1],
+pub(super) struct Waiting<'a> {
+    state: WaitingState<'a>,
+    lookup: OnceCell<AdmissionInput>,
+}
+
+enum WaitingState<'a> {
+    New(Box<NewRequest>),
+    Resumed(Box<Request<'a>>, WaitingCount),
+}
+
+impl<'a> Waiting<'a> {
+    pub fn new(queued: Queued, wake: Arc<Notify>) -> Self {
+        Self {
+            state: WaitingState::New(Box::new(NewRequest::new(queued, wake))),
+            lookup: OnceCell::new(),
+        }
+    }
+
+    pub fn admission(&self, model: &dyn BatchModel, enabled: bool) -> &AdmissionInput {
+        self.lookup
+            .get_or_init(|| model.prepare_admission(self.input(), enabled))
+    }
+
+    #[cfg(test)]
+    pub(super) fn resumed(&mut self) -> Option<&mut Request<'a>> {
+        match &mut self.state {
+            WaitingState::Resumed(req, _) => Some(req),
+            _ => None,
+        }
+    }
+
+    fn input(&self) -> &PreparedInput {
+        match &self.state {
+            WaitingState::New(new) => &new.input,
+            WaitingState::Resumed(req, _) => &req.input,
+        }
+    }
+
+    pub fn cache_enabled(&self, default: bool) -> bool {
+        match &self.state {
+            WaitingState::New(new) => new.cache_prompt.unwrap_or(default),
+            WaitingState::Resumed(req, _) => req.cache_enabled,
+        }
+    }
+
+    pub fn outbox(&self) -> &Outbox {
+        match &self.state {
+            WaitingState::New(new) => &new.outbox,
+            WaitingState::Resumed(req, _) => &req.outbox,
+        }
+    }
+
+    pub fn alive(&mut self, now: Instant) -> bool {
+        match &mut self.state {
+            WaitingState::New(new) => !new.outbox.cancelled(),
+            WaitingState::Resumed(req, _) => req.outbox.flush(now),
+        }
+    }
+
+    pub fn into_outbox(self) -> Outbox {
+        match self.state {
+            WaitingState::New(new) => new.outbox,
+            WaitingState::Resumed(req, _) => req.outbox,
+        }
+    }
+
+    pub fn admit(
+        self,
+        slot: AdmittedSlot,
+        cache_enabled: bool,
+        codec: &'a TextCodec,
+        info: &ModelInfo,
+    ) -> std::result::Result<Request<'a>, Outbox> {
+        let mut request = match self.state {
+            WaitingState::New(new) => new.start(codec, info, cache_enabled)?,
+            WaitingState::Resumed(req, _count) => *req,
+        };
+        // Only newly skipped original prompt rows contribute to per-request
+        // usage. Hits covering replayed or generated rows are worker metrics.
+        request.cached_tokens += slot
+            .cached_tokens
+            .min(request.prompt_len)
+            .saturating_sub(request.replay_until);
+        request.seq = Some(slot.seq);
+        request.position = slot.cached_tokens;
+        request.last_admitted = Instant::now();
+        request.next_capture_at = slot.next_capture_at;
+        Ok(request)
+    }
 }
 
 pub(super) struct Request<'a> {
     pub id: u64,
-    pub seq: SeqId,
-    input: PreparedInput,
+    seq: Option<SeqId>,
+    prompt_len: usize,
+    waiting_count: Arc<AtomicUsize>,
+    cache_enabled: bool,
+    pub last_admitted: Instant,
+    pub input: PreparedInput,
     queued: Instant,
     admitted: Instant,
     pub outbox: Outbox,
     sampler: Sampler,
     output: GeneratedText<'a>,
-    position: usize,
-    pending: Option<Pending>,
+    pub position: usize,
+    pub cached_tokens: usize,
+    pub next_capture_at: Option<usize>,
+    pub replay_until: usize,
     ttft_ms: Option<f64>,
     last_emit: Option<Instant>,
     itl_ms: Vec<f64>,
@@ -116,9 +223,26 @@ pub(super) struct Request<'a> {
     first_decode: Option<Instant>,
 }
 
-impl Request<'_> {
+impl<'a> Request<'a> {
+    pub fn seq(&self) -> SeqId {
+        self.seq.expect("active request")
+    }
+
+    pub fn detach_for_preempt(mut self) -> Waiting<'a> {
+        self.replay_until = self.replay_until.max(self.position);
+        self.position = 0;
+        self.seq = None;
+        self.next_capture_at = None;
+        self.waiting_count.fetch_add(1, Ordering::Relaxed);
+        let count = WaitingCount(self.waiting_count.clone());
+        Waiting {
+            state: WaitingState::Resumed(Box::new(self), count),
+            lookup: OnceCell::new(),
+        }
+    }
+
     pub fn is_prefill(&self) -> bool {
-        self.position < self.input.tokens.len()
+        !(self.position + 1 == self.input.tokens.len() && self.output.generated() > 0)
     }
 
     pub fn prefill_remaining(&self) -> usize {
@@ -126,27 +250,18 @@ impl Request<'_> {
     }
 
     pub fn is_complete(&self) -> bool {
-        !self.is_prefill() && self.output.reason().is_some()
+        self.position == self.input.tokens.len() && self.output.reason().is_some()
     }
 
     pub fn span(&self, rows: usize) -> Span<'_> {
-        let (tokens, positions, logits) = if let Some(pending) = &self.pending {
-            (&pending.token[..], &pending.position[..], true)
-        } else {
-            let end = self.position + rows;
-            (
-                &self.input.tokens[self.position..end],
-                &self.input.positions[self.position..end],
-                end == self.input.tokens.len() && self.output.reason().is_none(),
-            )
-        };
+        let end = self.position + rows;
         Span {
-            seq: self.seq,
+            seq: self.seq(),
             start: self.position,
-            tokens,
-            positions,
+            tokens: &self.input.tokens[self.position..end],
+            positions: &self.input.positions[self.position..end],
             embeddings: &[],
-            logits,
+            logits: end == self.input.tokens.len() && self.output.reason().is_none(),
         }
     }
 
@@ -157,7 +272,7 @@ impl Request<'_> {
             self.decode_ms += step_ms;
         }
         self.position += rows;
-        if !self.is_prefill() {
+        if self.position == self.input.tokens.len() {
             self.first_decode.get_or_insert(now);
         }
     }
@@ -182,10 +297,9 @@ impl Request<'_> {
             self.emit(piece, now)?;
         }
         if self.output.reason().is_none() {
-            self.pending = Some(Pending {
-                token: [token],
-                position: [[self.position; 3]],
-            });
+            self.input.tokens.push(token);
+            self.input.positions.push([self.position; 3]);
+            self.input.next_position = self.position + 1;
         }
         Ok(())
     }
@@ -203,12 +317,13 @@ impl Request<'_> {
         };
         let completion_tokens = self.output.generated();
         let finish_reason = self.output.reason().unwrap().into();
+        let slot = self.seq().slot;
         let result = GenerationResult {
             text: self.output.into_text(),
             finish_reason,
-            prompt_tokens: self.input.tokens.len(),
+            prompt_tokens: self.prompt_len,
             completion_tokens,
-            cached_tokens: 0,
+            cached_tokens: self.cached_tokens,
             timings: json!({
                 "queue_ms": (self.admitted - self.queued).as_secs_f64() * 1000.,
                 "prefill_ms": self.prefill_ms,
@@ -219,9 +334,9 @@ impl Request<'_> {
                 "itl_max_ms": self.itl_ms.last(), "itl_samples": self.itl_ms.len(),
                 "generation_ms": (now - self.queued).as_secs_f64() * 1000.,
             }),
-            stats: json!({"request_id": self.id, "slot": self.seq.slot, "target_consumed_tokens": self.position}),
+            stats: json!({"request_id": self.id, "slot": slot, "target_consumed_tokens": self.position}),
         };
-        tracing::info!(request_id = self.id, slot = self.seq.slot, prompt_tokens = result.prompt_tokens,
+        tracing::info!(request_id = self.id, slot = slot, prompt_tokens = result.prompt_tokens, cached_tokens = result.cached_tokens,
             completion_tokens = result.completion_tokens, timings = %result.timings, "batch generation finished");
         if let Err(error) = self.outbox.push(GenerationEvent::Finished(result)) {
             self.outbox.error(format!("{error:#}"));

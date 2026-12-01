@@ -316,6 +316,10 @@ pub trait LanguageModel {
 
 pub fn load(mut options: ModelOptions) -> Result<Box<dyn LanguageModel>> {
     anyhow::ensure!(
+        options.attention_tile != 128,
+        "attention-tile 128 requires parallel inference"
+    );
+    anyhow::ensure!(
         (1..=2).contains(&options.prefill_ubatches),
         "prefill-ubatches must be 1 or 2"
     );

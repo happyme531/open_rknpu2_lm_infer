@@ -6,7 +6,27 @@ pub struct Attention {
     pub(super) query_heads: usize,
     pub(super) kv_heads: usize,
     pub(super) dimension: usize,
+    pub(super) tile: usize,
+    pub(super) lut_exp: bool,
     pub(super) owner: Backend,
+}
+
+/// Sealing could not allocate host metadata; the live cache is still usable.
+#[derive(Debug)]
+pub(crate) struct PageSealNoMemory;
+
+impl std::fmt::Display for PageSealNoMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("insufficient memory to seal KV page")
+    }
+}
+
+impl std::error::Error for PageSealNoMemory {}
+
+pub(crate) struct AttentionPage {
+    pub(crate) metadata_bytes: u64,
+    handle: Handle<rk_npu_attention_f16_page>,
+    _owner: Backend,
 }
 
 /// Noncausal Attention with sequence-local scratch, freed on drop.
@@ -213,6 +233,51 @@ impl FullAttention {
     }
 }
 impl Attention {
+    pub(crate) fn seal_page(&self, page_index: usize) -> Result<AttentionPage> {
+        let cache = self.cache.lock().unwrap();
+        let mut raw = ptr::null_mut();
+        let rc =
+            unsafe { rk_npu_attention_f16_page_seal(cache.raw, page_index.try_into()?, &mut raw) };
+        if rc == RK_NPU_ERR_NOMEM {
+            return Err(PageSealNoMemory.into());
+        }
+        check(rc, "seal native KV page")?;
+        let stripes = (self.tile / 32 * self.kv_heads) as u64;
+        Ok(AttentionPage {
+            metadata_bytes: stripes
+                * (2 + if self.lut_exp {
+                    self.dimension as u64 * 4
+                } else {
+                    0
+                }),
+            handle: Handle::new(raw, rk_npu_attention_f16_page_free, "KV page")?,
+            _owner: self.owner.clone(),
+        })
+    }
+
+    pub(crate) fn attach_pages(&self, pages: &[&AttentionPage]) -> Result<()> {
+        let cache = self.cache.lock().unwrap();
+        let handles: Vec<_> = pages.iter().map(|p| p.handle.raw.cast_const()).collect();
+        check(
+            unsafe {
+                rk_npu_attention_f16_cache_attach_pages(
+                    cache.raw,
+                    handles.as_ptr(),
+                    handles.len().try_into()?,
+                )
+            },
+            "attach native KV pages",
+        )
+    }
+
+    pub(crate) fn trim_reservation(&self) -> Result<()> {
+        let cache = self.cache.lock().unwrap();
+        check(
+            unsafe { rk_npu_attention_f16_cache_trim_reservation(cache.raw) },
+            "return unused KV pages",
+        )
+    }
+
     pub fn truncate(&self, length: usize) -> Result<()> {
         let cache = self.cache.lock().unwrap();
         ensure!(
@@ -250,45 +315,6 @@ impl Attention {
         Ok(info.key_bytes + info.value_bytes + info.tail_bytes)
     }
     #[allow(dead_code, reason = "Used by continuous-batching models.")]
-    pub(super) fn reserve_tail(&self) -> Result<()> {
-        let cache = self.cache.lock().unwrap();
-        let b = self.owner.0.lock().unwrap();
-        let work = b.attention.as_ref().unwrap();
-        // A single final query binds the per-cache compact tail. Its largest
-        // partial tile is one 32-token stripe short of a complete PV tile.
-        let length = work.config.max_capacity.min(work.config.kv_tile - 32);
-        let zeros = vec![0u16; self.kv_heads * self.dimension * length as usize];
-        check(
-            unsafe {
-                rk_npu_attention_f16_cache_append(
-                    b.context.raw,
-                    cache.raw,
-                    zeros.as_ptr(),
-                    zeros.as_ptr(),
-                    length,
-                )
-            },
-            "prime reserved KV tail",
-        )?;
-        check(
-            unsafe {
-                rk_npu_attention_f16_prepare_query(
-                    b.context.raw,
-                    work.workspace.raw,
-                    cache.raw,
-                    1,
-                    length - 1,
-                )
-            },
-            "reserve compact KV tail",
-        )?;
-        check(
-            unsafe { rk_npu_attention_f16_cache_truncate(cache.raw, 0) },
-            "clear reserved KV tail fixture",
-        )
-    }
-
-    #[allow(dead_code, reason = "Used by continuous-batching models.")]
     pub(crate) fn batch_memory(&self) -> (u32, u64, u64) {
         let cache = self.cache.lock().unwrap();
         let mut info = rk_npu_attention_f16_cache_info::default();
@@ -298,18 +324,13 @@ impl Attention {
         )
         .expect("live native KV cache");
         let prefix_rows = u64::from(info.capacity as u32 / 32 + 1) * self.kv_heads as u64;
-        let lut_disabled = std::env::var("RK_NPU_ATTN_LUT_EXP").is_ok_and(|flag| flag != "1");
-        let totals = if lut_disabled {
+        let totals = if !self.lut_exp {
             0
         } else {
             (prefix_rows + self.kv_heads as u64) * self.dimension as u64 * 4
         };
         let absmax = prefix_rows * 2 + 64;
-        (
-            self.owner.domain_id(),
-            info.key_bytes + info.value_bytes + info.tail_bytes,
-            totals + absmax,
-        )
+        (self.owner.domain_id(), info.tail_bytes, totals + absmax)
     }
 
     pub fn reserve(&self, capacity: usize) -> Result<()> {

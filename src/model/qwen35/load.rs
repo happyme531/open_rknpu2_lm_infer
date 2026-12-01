@@ -9,7 +9,7 @@ use crate::model::trace::Trace;
 use crate::{
     model::{
         ModelInfo, ModelOptions,
-        batch::{self, BatchConfig, SeqPool},
+        batch::{self, BatchConfig, runtime::SeqPool},
         checkpoint::QuantLoader,
         cpu::Cpu,
         projection::{Linear, Projection},
@@ -132,13 +132,16 @@ pub(super) fn load(options: ModelOptions, batch_config: Option<BatchConfig>) -> 
         config.hidden_size,
     )?;
     let scale = (config.head_dim as f32).sqrt().recip();
-    let kv_bytes = Backend::attention_cache_bytes(
+    let kv_bytes = crate::model::batch::kv_budget(
         &options,
-        config.num_attention_heads,
-        config.num_key_value_heads,
-        config.head_dim,
-        scale,
-    )? as usize;
+        batch_config,
+        (
+            config.num_attention_heads,
+            config.num_key_value_heads,
+            config.head_dim,
+            scale,
+        ),
+    )?;
     let mut device_options = options.clone();
     if let Some(batch) = batch_config
         && config.moe.is_some()
@@ -220,13 +223,7 @@ pub(super) fn load(options: ModelOptions, batch_config: Option<BatchConfig>) -> 
             estimate += experts * h * f * 3 / 2 + experts * h * 4 + m.shared_intermediate * h * 3;
         }
         let kv = if *kind == LayerType::FullAttention {
-            if batch_config.is_some() {
-                (kv_bytes
-                    + batch::kv_tail_budget(&options, config.num_key_value_heads, config.head_dim))
-                    * slots
-            } else {
-                kv_bytes
-            }
+            kv_bytes
         } else {
             0
         };
@@ -304,8 +301,15 @@ pub(super) fn load(options: ModelOptions, batch_config: Option<BatchConfig>) -> 
                     config.head_dim,
                 );
                 for (slot, seq) in mixers.iter_mut().enumerate() {
-                    let cache = if batch_config.is_some() {
-                        batch::reserve_cache(backend, slot, i, qh, kh, d, scale)?
+                    let cache = if let Some(batch_config) = batch_config {
+                        batch::reserve_cache(
+                            backend,
+                            batch_config,
+                            options.attention_tile,
+                            slot,
+                            i,
+                            (qh, kh, d, scale),
+                        )?
                     } else {
                         let cache = backend.attention(qh, kh, d, scale)?;
                         cache.reserve(options.context)?;
@@ -444,7 +448,7 @@ pub(super) fn load(options: ModelOptions, batch_config: Option<BatchConfig>) -> 
                 crate::model::SpeculativeType::None | crate::model::SpeculativeType::DraftMtp
             ),
     )?;
-    let states = mixers
+    let states: Vec<_> = mixers
         .into_iter()
         .map(|mixers| SeqState {
             mixers: mixers.into(),
@@ -453,7 +457,17 @@ pub(super) fn load(options: ModelOptions, batch_config: Option<BatchConfig>) -> 
             reserved,
         })
         .collect();
-    let sequences = SeqPool::new(states, options.context, batch_config);
+    let checkpoints = batch::ssm_pool::SsmCheckpointPool::new(
+        &states[0],
+        batch_config.map_or(0, |b| b.ssm_checkpoints),
+    )?;
+    let sequences = SeqPool::with_checkpoints(
+        states,
+        options.context,
+        options.attention_tile,
+        batch_config,
+        checkpoints,
+    );
     let logits = Vec::with_capacity(batch_config.map_or(0, |c| c.slots * info.vocab_size));
     Ok(Qwen35 {
         options,

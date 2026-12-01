@@ -18,7 +18,7 @@ use std::{
 };
 mod batch;
 mod step;
-use super::batch::{BatchConfig, SeqPool};
+use super::batch::{BatchConfig, runtime::SeqPool};
 use super::pipeline::{self, Layers};
 use crate::npu::ExecutionLane;
 mod head;
@@ -83,7 +83,7 @@ struct Buffers {
     workspaces: super::workspace::Workspaces,
 }
 
-struct DenseSeqState {
+pub(super) struct DenseSeqState {
     caches: Vec<Attention>,
     position: usize,
     reserved_tokens: usize,
@@ -233,17 +233,12 @@ impl Dense {
             ensure!(head.floating(), "unquantized lm_head must be BF16/F16/F32");
             Some(head)
         };
-        let kv_per_layer =
-            Backend::attention_cache_bytes(&options, qh, kh, d, attention_scale)? as usize;
+        let kv_for_layer =
+            super::batch::kv_budget(&options, batch_config, (qh, kh, d, attention_scale))?;
         let mut backends = vec![Backend::new(&options, 15)?];
         let mut reserved = 0usize;
         let mut layers = Vec::with_capacity(count);
         let slots = batch_config.map_or(1, |config| config.slots);
-        let kv_for_layer = if batch_config.is_some() {
-            (kv_per_layer + super::batch::kv_tail_budget(&options, kh, d)) * slots
-        } else {
-            kv_per_layer
-        };
         let mut caches: Vec<Vec<Attention>> =
             (0..slots).map(|_| Vec::with_capacity(count)).collect();
         for i in 0..count {
@@ -290,16 +285,15 @@ impl Dense {
                 reserved = 0;
             }
             let backend = backends.last().unwrap();
-            if batch_config.is_some() {
+            if let Some(config) = batch_config {
                 for (slot, seq) in caches.iter_mut().enumerate() {
                     seq.push(super::batch::reserve_cache(
                         backend,
+                        config,
+                        options.attention_tile,
                         slot,
                         i,
-                        qh,
-                        kh,
-                        d,
-                        attention_scale,
+                        (qh, kh, d, attention_scale),
                     )?);
                 }
             }
@@ -384,7 +378,12 @@ impl Dense {
                 reserved_tokens,
             })
             .collect();
-        let sequences = SeqPool::new(states, options.context, batch_config);
+        let sequences = SeqPool::new(
+            states,
+            options.context,
+            options.attention_tile,
+            batch_config,
+        );
         let scatter_width = layers
             .iter()
             .flat_map(|l| [&l.qkv, &l.gate_up])

@@ -83,6 +83,20 @@ def wait_health(port, predicate, seconds=30):
     raise RuntimeError(f"server did not reach requested state on port {port}")
 
 
+def drained_kv(port):
+    state = wait_health(port, lambda s: not s["active"] and not s["waiting"]
+                        and s["batch_prefix"]["active_blocks"] == 0)
+    prefix = state["batch_prefix"]
+    assert prefix["free_blocks"] == prefix["total_blocks"], prefix
+    for pool in state["kv_pools"]:
+        layers, remainder = divmod(pool["max_pages"], prefix["total_blocks"])
+        assert layers and not remainder, pool
+        assert 0 <= pool["free_pages"] <= pool["allocated_pages"] <= pool["max_pages"], pool
+        assert pool["allocated_pages"] - pool["free_pages"] == prefix["cached_blocks"] * layers, (pool, prefix)
+        assert pool["allocated_bytes"] <= pool["capacity_bytes"], pool
+    return state
+
+
 def percentiles(values):
     values = sorted(values)
     if not values:
@@ -119,7 +133,7 @@ def run_workload(args, port):
         warm = [pool.submit(perform, request(prompt, 4, i))
                 for i, prompt in enumerate(prompts[:4])]
         assert all(job.result()["status"] == 200 for job in warm)
-        initial = wait_health(port, lambda s: not s["active"] and not s["waiting"])
+        initial = drained_kv(port)
 
         deterministic = request([1000], 16, 987)
         reference = perform(deterministic)
@@ -169,18 +183,21 @@ def run_workload(args, port):
         assert all(job.result()["status"] == 200 for job in active)
 
         rss = []
+        allocated = []
         for _ in range(args.cycles):
             results = burst(8, 410)
             assert all(result["status"] == 200 for result in results), results
-            status = wait_health(port, lambda s: not s["active"] and not s["waiting"])
-            assert status["kv_payload_bytes"] == initial["kv_payload_bytes"], status
+            status = drained_kv(port)
+            allocated.append({p["iommu_domain_id"]: p["allocated_pages"] for p in status["kv_pools"]})
             rss.append(status["rss_kib"])
-        final = wait_health(port, lambda s: not s["active"] and not s["waiting"])
+        final = drained_kv(port)
 
+    if len(allocated) >= 3:
+        assert allocated[-1] == allocated[-2], allocated
     if len(rss) >= 4:
         assert max(rss[-3:]) - min(rss[-3:]) < 16 * 1024, rss
     return {"load": sampled, "initial_health": initial, "final_health": final,
-            "rss_kib": rss, "queued_requests_completed": len(queued), "seed_and_stop": "pass",
+            "rss_kib": rss, "allocated_pages_by_domain": allocated, "queued_requests_completed": len(queued), "seed_and_stop": "pass",
             "midstream_disconnect": "pass", "slow_reader": "pass"}
 
 

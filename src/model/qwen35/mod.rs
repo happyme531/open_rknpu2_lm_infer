@@ -12,6 +12,7 @@ mod moe;
 mod mtp;
 mod multimodal;
 mod prefill;
+mod recurrent_checkpoint;
 mod rope;
 mod runtime;
 mod stats;

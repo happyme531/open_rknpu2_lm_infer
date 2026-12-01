@@ -22,9 +22,11 @@ use std::{
 mod ffi {
     include!(concat!(env!("OUT_DIR"), "/npu_bindings.rs"));
 }
+pub(crate) use ffi::rk_npu_attention_f16_pool_info as KvPoolInfo;
 use ffi::*;
 mod attention;
 pub use attention::{Attention, FullAttention};
+pub(crate) use attention::{AttentionPage, PageSealNoMemory};
 mod gated_delta;
 pub use gated_delta::GatedDelta;
 mod floating;
@@ -79,8 +81,8 @@ pub fn configure_cpu(options: &mut ModelOptions) -> Result<()> {
         "ctx-size must fit the native token count"
     );
     ensure!(
-        [256, 512, 1024, 2048, 4096].contains(&options.attention_tile),
-        "attention tile must be 256/512/1024/2048/4096"
+        [128, 256, 512, 1024, 2048, 4096].contains(&options.attention_tile),
+        "attention tile must be 128/256/512/1024/2048/4096"
     );
     ensure!(
         [1, 2, 4, 3, 7].contains(&options.npu_mask),
@@ -365,6 +367,7 @@ struct BackendInner {
     padding: LinearPadding,
     moe_work: BTreeMap<moe::Key, moe::Work>,
     attention: Option<AttentionWork>,
+    kv_pool: Option<Handle<rk_npu_attention_f16_pool>>,
     material: BTreeMap<Key, Material>,
     w8_partitions: BTreeMap<(usize, usize), usize>,
     w8_strategies: BTreeMap<WorkKey, rk_npu_matmul_strategy>,
@@ -447,6 +450,48 @@ fn attention_config(
     config
 }
 
+fn paged_attention_config(
+    mut config: rk_npu_attention_f16_config,
+    pool_tokens: usize,
+) -> rk_npu_attention_f16_config {
+    // Pool capacity is tile-aligned, so min also preserves the native
+    // 32-row alignment used to represent the configured context.
+    config.max_capacity = config.max_capacity.min(pool_tokens as i32);
+    config.initial_capacity = config.initial_capacity.min(config.max_capacity);
+    config.flags |= RK_NPU_ATTENTION_F16_PAGED_KV;
+    config
+}
+
+fn validate_paged_attention(config: &rk_npu_attention_f16_config) -> Result<()> {
+    let mut sizes = rk_npu_attention_f16_sizes::default();
+    check(
+        unsafe {
+            rk_npu_attention_f16_query(
+                config,
+                config.max_capacity,
+                config.max_query_rows,
+                config.max_capacity,
+                &mut sizes,
+            )
+        },
+        "query maximum paged Attention geometry",
+    )
+    .with_context(|| {
+        format!(
+            "paged Attention cannot cover {} tokens with tile={}, KV heads={}, head dimension={}; reduce --ctx-size or --kv-pool-tokens",
+            config.max_capacity, config.kv_tile, config.kv_heads, config.head_dim,
+        )
+    })
+}
+
+enum AttentionStorage {
+    Dynamic,
+    Pooled {
+        new_pages: usize,
+        pool_tokens: usize,
+    },
+}
+
 impl Backend {
     pub fn attention_cache_bytes(
         options: &ModelOptions,
@@ -516,6 +561,7 @@ impl Backend {
             padding: LinearPadding::default(),
             moe_work: BTreeMap::new(),
             attention: None,
+            kv_pool: None,
             material: BTreeMap::new(),
             w8_partitions: BTreeMap::new(),
             w8_strategies: BTreeMap::new(),
@@ -673,21 +719,41 @@ impl Backend {
             dimension,
             softmax_scale,
             false,
-            false,
+            AttentionStorage::Dynamic,
         )
     }
-    #[allow(dead_code, reason = "Used by continuous-batching models.")]
-    pub(crate) fn reserved_attention(
+    pub(crate) fn pooled_attention(
         &self,
         query_heads: usize,
         kv_heads: usize,
         dimension: usize,
         softmax_scale: f32,
+        new_pages: usize,
+        pool_tokens: usize,
     ) -> Result<Attention> {
-        let attention =
-            self.attention_masked(query_heads, kv_heads, dimension, softmax_scale, false, true)?;
-        attention.reserve_tail()?;
-        Ok(attention)
+        self.attention_masked(
+            query_heads,
+            kv_heads,
+            dimension,
+            softmax_scale,
+            false,
+            AttentionStorage::Pooled {
+                new_pages,
+                pool_tokens,
+            },
+        )
+    }
+
+    pub(crate) fn kv_pool_info(&self) -> Option<KvPoolInfo> {
+        let b = self.0.lock().unwrap();
+        let pool = b.kv_pool.as_ref()?;
+        let mut info = rk_npu_attention_f16_pool_info::default();
+        check(
+            unsafe { rk_npu_attention_f16_pool_get_info(pool.raw, &mut info) },
+            "native KV pool",
+        )
+        .expect("live native KV pool");
+        Some(info)
     }
 
     #[allow(dead_code, reason = "Used by continuous-batching models.")]
@@ -742,7 +808,7 @@ impl Backend {
             dimension,
             (dimension as f32).sqrt().recip(),
             true,
-            false,
+            AttentionStorage::Dynamic,
         )
     }
     fn attention_masked(
@@ -752,7 +818,7 @@ impl Backend {
         dimension: usize,
         softmax_scale: f32,
         noncausal: bool,
-        reserve: bool,
+        storage: AttentionStorage,
     ) -> Result<Attention> {
         let mut b = self.0.lock().unwrap();
         ensure!(
@@ -766,31 +832,60 @@ impl Backend {
                 && softmax_scale > 0.0,
             "native GQA requires Hq divisible by Hkv, Hkv within 1..32, D divisible by 32 and a positive softmax scale"
         );
+        let paged = matches!(storage, AttentionStorage::Pooled { .. });
         if b.attention.is_none() {
             let mut config =
                 attention_config(&b.options, query_heads, kv_heads, dimension, softmax_scale);
             if noncausal {
                 config.mask_mode = RK_NPU_ATTENTION_F16_NO_MASK;
             }
+            if let AttentionStorage::Pooled { pool_tokens, .. } = storage {
+                config = paged_attention_config(config, pool_tokens);
+                validate_paged_attention(&config)?;
+            }
             b.attention = Some(AttentionWork::new(b.domain.raw, config, b.options.chunk)?);
         }
-        let mut cfg = b.attention.as_ref().unwrap().config;
+        let cfg = b.attention.as_ref().unwrap().config;
         ensure!(
             cfg.query_heads as usize == query_heads
                 && cfg.kv_heads as usize == kv_heads
                 && cfg.head_dim as usize == dimension
                 && cfg.softmax_scale == softmax_scale
-                && (cfg.mask_mode == RK_NPU_ATTENTION_F16_NO_MASK) == noncausal,
+                && (cfg.mask_mode == RK_NPU_ATTENTION_F16_NO_MASK) == noncausal
+                && (cfg.flags & RK_NPU_ATTENTION_F16_PAGED_KV != 0) == paged,
             "attention workspace geometry mismatch"
         );
-        if reserve {
-            cfg.initial_capacity = cfg.max_capacity;
-        }
         let mut raw = ptr::null_mut();
-        check(
-            unsafe { rk_npu_attention_f16_cache_create(b.domain.raw, &cfg, &mut raw) },
-            "create native KV cache",
-        )?;
+        if let AttentionStorage::Pooled { new_pages, .. } = storage {
+            if b.kv_pool.is_none() {
+                let mut pool = ptr::null_mut();
+                check(
+                    unsafe { rk_npu_attention_f16_pool_create(b.domain.raw, &cfg, &mut pool) },
+                    "create native KV pool",
+                )?;
+                b.kv_pool = Some(Handle::new(
+                    pool,
+                    rk_npu_attention_f16_pool_free,
+                    "KV pool",
+                )?);
+            }
+            let pool = b.kv_pool.as_ref().unwrap().raw;
+            if new_pages != 0 {
+                check(
+                    unsafe { rk_npu_attention_f16_pool_add_capacity(pool, new_pages as u64) },
+                    "budget native KV pages",
+                )?;
+            }
+            check(
+                unsafe { rk_npu_attention_f16_cache_create_pooled(pool, &mut raw) },
+                "create native paged KV cache",
+            )?;
+        } else {
+            check(
+                unsafe { rk_npu_attention_f16_cache_create(b.domain.raw, &cfg, &mut raw) },
+                "create native KV cache",
+            )?;
+        }
         Ok(Attention {
             cache: Mutex::new(Handle::new(
                 raw,
@@ -800,6 +895,9 @@ impl Backend {
             query_heads,
             kv_heads,
             dimension,
+            tile: cfg.kv_tile as usize,
+            lut_exp: cfg.flags & RK_NPU_ATTENTION_F16_STABLE_SOFTMAX != 0
+                && std::env::var_os("RK_NPU_ATTN_LUT_EXP").is_none_or(|v| v == "1"),
             owner: self.clone(),
         })
     }
@@ -1622,6 +1720,24 @@ mod tests {
         };
         configure_cpu(&mut options)?;
         Ok(options)
+    }
+
+    #[test]
+    fn paged_attention_checks_the_maximum_reachable_descriptor_geometry() -> Result<()> {
+        let mut options = options(std::path::Path::new(""))?;
+        options.context = 131_072;
+        let scale = (256.0f32).sqrt().recip();
+        let config = attention_config(&options, 16, 4, 256, scale);
+        assert!(Backend::attention_cache_bytes(&options, 16, 4, 256, scale).is_ok());
+        assert!(validate_paged_attention(&paged_attention_config(config, 131_072)).is_err());
+        let small_pool = paged_attention_config(config, 4096);
+        assert_eq!(small_pool.max_capacity, 4096);
+        validate_paged_attention(&small_pool)?;
+        options.context = 4001;
+        let short_context =
+            paged_attention_config(attention_config(&options, 16, 4, 256, scale), 131_072);
+        assert_eq!(short_context.max_capacity, 4032);
+        validate_paged_attention(&short_context)
     }
 
     fn oracle(matrix: &QuantMatrix, input: &[f32], rows: usize) -> Vec<f32> {

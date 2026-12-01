@@ -1,11 +1,84 @@
 //! KDA and convolution checkpoints; absorbed MLA KV remains resident.
 use super::*;
-use crate::{input::PreparedInput, model::PreparedPrefill};
+use crate::{
+    input::PreparedInput,
+    model::{PreparedPrefill, batch::ssm_pool::SsmState},
+};
 
-pub(super) struct Checkpoint {
+pub(in crate::model) struct Checkpoint {
+    position: usize,
     recurrent: Vec<mixer::Snapshot>,
 }
 pub(super) type PrefixCache = crate::model::prefix_cache::PrefixCache<Checkpoint>;
+
+impl Checkpoint {
+    fn restore_kda(&self, layers: &mut [Layer]) -> Result<()> {
+        let mut buffers = self.recurrent.iter();
+        for layer in layers {
+            if let mixer::Mixer::Kda(k) = &mut layer.mixer {
+                k.copy_from_checkpoint(buffers.next().unwrap())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SsmState for Ling3Tiny {
+    type Checkpoint = Checkpoint;
+
+    fn checkpoint_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                mixer::Mixer::Kda(k) => k.checkpoint_bytes(),
+                mixer::Mixer::Mla(_) => 0,
+            })
+            .sum()
+    }
+
+    fn new_checkpoint(&self) -> Result<Checkpoint> {
+        Ok(Checkpoint {
+            position: self.position,
+            recurrent: self
+                .layers
+                .iter()
+                .filter_map(|layer| layer.mixer.snapshot())
+                .collect(),
+        })
+    }
+
+    fn copy_into_checkpoint(&self, dst: &mut Checkpoint) -> Result<()> {
+        let mut buffers = dst.recurrent.iter_mut();
+        for layer in &self.layers {
+            if let mixer::Mixer::Kda(k) = &layer.mixer {
+                k.copy_into_checkpoint(buffers.next().unwrap())?;
+            }
+        }
+        dst.position = self.position;
+        Ok(())
+    }
+
+    fn copy_from_checkpoint(&mut self, src: &Checkpoint) -> Result<()> {
+        src.restore_kda(&mut self.layers)?;
+        self.position = src.position;
+        self.last_hidden.clear();
+        self.logits.clear();
+        Ok(())
+    }
+
+    fn swap_checkpoint(&mut self, buf: &mut Checkpoint) -> Result<()> {
+        let mut buffers = buf.recurrent.iter_mut();
+        for layer in &mut self.layers {
+            if let mixer::Mixer::Kda(k) = &mut layer.mixer {
+                k.swap_checkpoint(buffers.next().unwrap());
+            }
+        }
+        std::mem::swap(&mut self.position, &mut buf.position);
+        self.last_hidden.clear();
+        self.logits.clear();
+        Ok(())
+    }
+}
 
 impl Ling3Tiny {
     fn save_prefix_checkpoint(&mut self) -> Result<()> {
@@ -17,15 +90,15 @@ impl Ling3Tiny {
         }
         let start = Instant::now();
         self.prefix_cache.make_room();
-        let recurrent: Vec<_> = self
-            .layers
+        let checkpoint = self.new_checkpoint()?;
+        let bytes = checkpoint
+            .recurrent
             .iter()
-            .filter_map(|l| l.mixer.snapshot())
-            .collect();
-        let bytes = recurrent.iter().map(mixer::Snapshot::bytes).sum();
+            .map(mixer::Snapshot::bytes)
+            .sum();
         self.prefix_cache.insert(
             self.position,
-            Checkpoint { recurrent },
+            checkpoint,
             bytes,
             start.elapsed().as_secs_f64() * 1000.,
         );
@@ -48,13 +121,9 @@ impl Ling3Tiny {
         };
         let position = checkpoint.position;
         let result = (|| -> Result<()> {
-            let mut snapshots = checkpoint.state.recurrent.iter();
+            checkpoint.state.restore_kda(&mut self.layers)?;
             for layer in &mut self.layers {
-                let snapshot = match &layer.mixer {
-                    mixer::Mixer::Kda(_) => snapshots.next(),
-                    mixer::Mixer::Mla(_) => None,
-                };
-                layer.mixer.restore(snapshot, position)?;
+                layer.mixer.truncate_mla(position)?;
             }
             self.position = position;
             self.last_hidden.clear();

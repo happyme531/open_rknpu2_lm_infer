@@ -292,8 +292,25 @@ impl Engine {
             "model": self.info().id, "parallel": serving.parallel, "active": serving.active,
             "waiting": serving.waiting, "blocked": serving.blocked});
         if matches!(sender, JobSender::Batch(_)) {
-            for key in ["batch", "kv_payload_bytes", "rss_kib", "slot_reset"] {
+            for key in [
+                "batch",
+                "batch_prefix",
+                "kv_payload_bytes",
+                "kv_cpu_metadata_bytes_estimate",
+                "rss_kib",
+                "peak_rss_kib",
+                "slot_reset",
+            ] {
                 health[key] = stats.diagnostics[key].clone();
+            }
+            if let Some(domains) = stats.diagnostics["domains"].as_array() {
+                let pools: Vec<_> = domains
+                    .iter()
+                    .filter_map(|domain| domain.get("kv_pool").cloned())
+                    .collect();
+                if !pools.is_empty() {
+                    health["kv_pools"] = pools.into();
+                }
             }
         }
         (available, health)

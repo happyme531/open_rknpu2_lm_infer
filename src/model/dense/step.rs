@@ -1,52 +1,61 @@
-use super::{Dense, LayerPass, elapsed};
-use crate::model::{
-    ModelInfo,
-    batch::{
-        self, Admission, BatchCapabilities, BatchModel, SeqId, Span, StepLayout, StepOutput,
-        StepResult,
+use super::{Dense, DenseSeqState, LayerPass, elapsed};
+use crate::{
+    model::{
+        ModelInfo,
+        batch::{
+            self, Span, StepLayout,
+            runtime::{BatchBackend, BatchState, SeqPool},
+        },
     },
+    npu::Attention,
 };
 use anyhow::Result;
 use serde_json::Value;
 use std::time::Instant;
 
-impl BatchModel for Dense {
-    fn info(&self) -> &ModelInfo {
+impl BatchState for DenseSeqState {
+    fn position(&self) -> usize {
+        self.position
+    }
+    fn rope_position(&self) -> usize {
+        self.position
+    }
+    fn set_position(&mut self, position: usize) {
+        self.position = position;
+    }
+    fn advance(&mut self, span: &Span<'_>) {
+        self.position += span.tokens.len();
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.reset(Attention::reset)
+    }
+    fn visit_kv(&self, visit: impl FnMut(&Attention) -> Result<()>) -> Result<()> {
+        self.caches.iter().try_for_each(visit)
+    }
+}
+
+impl BatchBackend for Dense {
+    type State = DenseSeqState;
+    type Checkpoints = ();
+    fn pool(&self) -> &SeqPool<DenseSeqState> {
+        &self.sequences
+    }
+    fn pool_mut(&mut self) -> &mut SeqPool<DenseSeqState> {
+        &mut self.sequences
+    }
+    fn model_info(&self) -> &ModelInfo {
         &self.info
     }
-
-    fn capabilities(&self) -> BatchCapabilities {
-        self.sequences.capabilities(self.options.chunk)
+    fn chunk(&self) -> usize {
+        self.options.chunk
     }
-
-    fn try_admit(&mut self, total_tokens: usize) -> Admission {
-        self.sequences.try_admit(total_tokens)
+    fn forward(&mut self, layout: &StepLayout<'_, '_>) -> Result<()> {
+        self.step(layout)
     }
-
-    fn release(&mut self, seq: SeqId) -> Result<()> {
-        self.sequences
-            .release(seq, |state| state.reset(|cache| cache.truncate(0)))
+    fn step_logits(&self) -> &[f32] {
+        &self.work.batch_logits
     }
-
-    fn execute_step(&mut self, spans: &[Span<'_>]) -> StepResult<StepOutput<'_>> {
-        let layout = self.sequences.layout(
-            spans,
-            self.options.chunk,
-            self.info.vocab_size,
-            |s| s.position,
-            |s| s.position,
-        )?;
-        let execution = self.step(&layout);
-        self.sequences.complete_step(
-            layout,
-            execution,
-            &self.work.batch_logits,
-            self.info.vocab_size,
-            |state, span| state.position += span.tokens.len(),
-        )
-    }
-
-    fn stats(&self) -> Value {
+    fn model_stats(&self) -> Value {
         let mut stats = batch::memory_stats(
             crate::model::metrics::backend_stats(&self.backends, self.weights.head.backend()),
             self.sequences.states().map(|s| {
@@ -56,6 +65,7 @@ impl BatchModel for Dense {
                 )
             }),
             self.sequences.reset_stats(),
+            &self.backends,
         );
         stats["cpu_scratch_bytes"] = serde_json::json!(
             self.work

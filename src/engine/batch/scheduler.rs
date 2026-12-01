@@ -7,7 +7,7 @@ use crate::{
     engine::{EngineStats, ServingSnapshot, ServingTokens},
     model::{
         ModelInfo,
-        batch::{Admission, BatchCapabilities, BatchModel, StepError},
+        batch::{AdmitError, BatchCapabilities, BatchModel, StepError},
     },
     text::TextCodec,
 };
@@ -19,7 +19,7 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -32,6 +32,9 @@ struct Planned {
 #[derive(Default)]
 struct Metrics {
     steps: u64,
+    preemptions: u64,
+    admit_deferred_kv: u64,
+    recomputed_rows: u64,
     tokens: ServingTokens,
     prefill_ms: f64,
     decode_ms: f64,
@@ -65,12 +68,14 @@ pub(super) struct Scheduler<'a> {
     caps: BatchCapabilities,
     info: ModelInfo,
     active: Vec<Option<Request<'a>>>,
-    waiting: VecDeque<Waiting>,
+    waiting: VecDeque<Waiting<'a>>,
     terminal: Vec<Outbox>,
     prefill_cursor: usize,
     metrics: Metrics,
     stats: Arc<RwLock<EngineStats>>,
+    last_model_stats: Instant,
     refill_started: Vec<Option<Instant>>,
+    cache_prompt: bool,
 }
 
 impl<'a> Scheduler<'a> {
@@ -78,11 +83,12 @@ impl<'a> Scheduler<'a> {
         model: Box<dyn BatchModel>,
         codec: &'a TextCodec,
         stats: Arc<RwLock<EngineStats>>,
+        cache_prompt: bool,
     ) -> Self {
         let caps = model.capabilities();
         let info = model.info().clone();
         let active = (0..caps.max_slots).map(|_| None).collect();
-        let scheduler = Self {
+        let mut scheduler = Self {
             model,
             codec,
             caps,
@@ -93,13 +99,15 @@ impl<'a> Scheduler<'a> {
             prefill_cursor: 0,
             metrics: Metrics::default(),
             stats,
+            last_model_stats: Instant::now(),
             refill_started: vec![None; caps.max_slots],
+            cache_prompt,
         };
         scheduler.publish(true);
         scheduler
     }
 
-    fn publish(&self, refresh_model: bool) {
+    fn publish(&mut self, refresh_model: bool) {
         let serving = ServingSnapshot {
             tokens: self.metrics.tokens,
             active: self.active.iter().flatten().count() as u64,
@@ -113,7 +121,12 @@ impl<'a> Scheduler<'a> {
             waiting: self.waiting.len() as u64,
             speculation: "none",
         };
-        let model_stats = refresh_model.then(|| self.model.stats());
+        let model_stats = (refresh_model
+            || self.last_model_stats.elapsed() >= Duration::from_secs(1))
+        .then(|| {
+            self.last_model_stats = Instant::now();
+            self.model.stats()
+        });
         let mut stats = self.stats.write().unwrap();
         if let Some(model_stats) = model_stats {
             stats.diagnostics = model_stats;
@@ -125,7 +138,8 @@ impl<'a> Scheduler<'a> {
             "blocked": serving.blocked,
             "waiting": serving.waiting,
             "terminal": self.terminal.len(),
-            "steps": self.metrics.steps, "prefill_rows": serving.tokens.prefill, "decode_rows": serving.tokens.decode,
+            "admit_deferred_kv": self.metrics.admit_deferred_kv, "preemptions": self.metrics.preemptions, "recomputed_rows": self.metrics.recomputed_rows,
+            "steps": self.metrics.steps, "prefill_rows": serving.tokens.prefill, "cached_rows": serving.tokens.cached, "decode_rows": serving.tokens.decode,
             "prefill_step_ms": self.metrics.prefill_ms, "decode_step_ms": self.metrics.decode_ms,
             "mixed_step_ms": self.metrics.mixed_ms, "vision_ms": 0.0, "last_step": self.metrics.last,
             "slot_refills": self.metrics.refills, "slot_refill_ms": self.metrics.refill_ms,
@@ -133,48 +147,11 @@ impl<'a> Scheduler<'a> {
         });
     }
 
-    fn reject(&mut self, mut waiting: Waiting, message: String) {
-        waiting.outbox.error(message);
-        self.terminal.push(waiting.outbox);
-    }
-
-    fn admit(&mut self) -> Result<()> {
-        while let Some(waiting) = self.waiting.front() {
-            let admission = self.model.try_admit(waiting.total_tokens());
-            if admission == Admission::Wait {
-                break;
-            }
-            let waiting = self.waiting.pop_front().unwrap();
-            match admission {
-                Admission::Ready(seq) => match waiting.admit(seq, self.codec, &self.info) {
-                    Ok(request) => {
-                        let slot = usize::from(seq.slot);
-                        self.active[slot] = Some(request);
-                        if let Some(start) = self.refill_started[slot].take() {
-                            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-                            self.metrics.refills += 1;
-                            self.metrics.refill_ms += elapsed;
-                            self.metrics.refill_max_ms = self.metrics.refill_max_ms.max(elapsed);
-                        }
-                    }
-                    Err(outbox) => {
-                        self.terminal.push(outbox);
-                        self.model.release(seq)?;
-                    }
-                },
-                Admission::CannotFit => {
-                    self.reject(waiting, "request exceeds the slot context".into())
-                }
-                Admission::Wait => unreachable!(),
-            }
-        }
-        Ok(())
-    }
-
     fn retire(&mut self, slot: usize, error: Option<String>, now: Instant) -> Result<()> {
         let request = self.active[slot].take().unwrap();
         self.refill_started[slot] = (!self.waiting.is_empty()).then(Instant::now);
-        let released = self.model.release(request.seq);
+        let completed = request.is_complete() && !request.outbox.cancelled();
+        let released = self.model.release(request.seq());
         let error = released
             .as_ref()
             .err()
@@ -184,14 +161,14 @@ impl<'a> Scheduler<'a> {
             let mut outbox = request.outbox;
             outbox.error(message);
             self.terminal.push(outbox);
-        } else if request.is_complete() && !request.outbox.cancelled() {
+        } else if completed {
             self.terminal.push(request.finish(now));
         }
         released
     }
 
     fn reap(&mut self, now: Instant) -> Result<bool> {
-        self.waiting.retain(|request| !request.outbox.cancelled());
+        self.waiting.retain_mut(|request| request.alive(now));
         let mut released = false;
         for slot in 0..self.active.len() {
             if let Some(request) = &mut self.active[slot]
@@ -204,43 +181,212 @@ impl<'a> Scheduler<'a> {
         Ok(released)
     }
 
-    fn plan(&mut self) -> Vec<Planned> {
-        let mut plan = Vec::with_capacity(self.caps.max_slots);
-        for (slot, request) in self.active.iter().enumerate() {
-            if request
-                .as_ref()
-                .is_some_and(|r| !r.outbox.blocked() && !r.is_prefill())
-            {
-                plan.push(Planned {
-                    slot,
-                    rows: 1,
-                    prefill: false,
-                });
-            }
+    fn preempt(&mut self) -> Result<()> {
+        ensure!(
+            self.active.iter().flatten().count() > 1,
+            "single request exceeds KV pool capacity"
+        );
+        // Keep a runnable sequence when all its peers are stalled on output.
+        // Otherwise the same victim could replay up to the same page boundary
+        // on each tick until the slow client drains.
+        let runnable = self
+            .active
+            .iter()
+            .flatten()
+            .filter(|r| !r.outbox.blocked())
+            .count();
+        let slot = self
+            .active
+            .iter()
+            .flatten()
+            .filter(|r| runnable != 1 || r.outbox.blocked())
+            .max_by_key(|r| (r.is_prefill(), r.last_admitted))
+            .unwrap()
+            .seq()
+            .slot as usize;
+        let free_blocks_before = self.model.kv_free_blocks();
+        self.model
+            .release(self.active[slot].as_ref().unwrap().seq())?;
+        let request = self.active[slot].take().unwrap();
+        tracing::info!(
+            request_id = request.id,
+            slot,
+            position = request.position,
+            is_prefill = request.is_prefill(),
+            free_blocks_before,
+            free_blocks_after = self.model.kv_free_blocks(),
+            active_after = self.active.iter().flatten().count(),
+            waiting_after = self.waiting.len() + 1,
+            "batch request preempted"
+        );
+        self.waiting.push_front(request.detach_for_preempt());
+        self.metrics.preemptions += 1;
+        Ok(())
+    }
+
+    /// Append the largest span that fits both the remaining row and block budgets.
+    fn plan_slot(
+        &self,
+        slot: usize,
+        remaining: &mut usize,
+        available: &mut usize,
+        plan: &mut Vec<Planned>,
+    ) {
+        let r = self.active[slot].as_ref().unwrap();
+        let mut rows = r
+            .prefill_remaining()
+            .min(*remaining)
+            .min(self.caps.max_span_rows);
+        if let Some(boundary) = r.next_capture_at {
+            debug_assert!(boundary > r.position);
+            rows = rows.min(boundary - r.position);
         }
-        let remaining = self.caps.max_rows - plan.len();
-        if remaining != 0 {
+        let end = r.position + rows;
+        let need = self.model.step_blocks_needed(&[(r.seq(), end)]);
+        if need > *available {
+            let last_page = end.div_ceil(self.caps.page_size) - (need - *available);
+            rows = (last_page * self.caps.page_size).saturating_sub(r.position);
+        }
+        if rows > 0 {
+            plan.push(Planned {
+                slot,
+                rows,
+                prefill: r.is_prefill(),
+            });
+            *remaining -= rows;
+            *available -= need.min(*available);
+        }
+    }
+
+    fn plan(&mut self) -> Result<Vec<Planned>> {
+        let mut preempted = false;
+        loop {
+            let mut plan = Vec::with_capacity(self.caps.max_slots);
+            let mut ends = Vec::new();
+            for (slot, r) in self.active.iter().enumerate() {
+                if let Some(r) = r
+                    && !r.outbox.blocked()
+                    && !r.is_prefill()
+                {
+                    ends.push((r.seq(), r.position + 1));
+                    plan.push(Planned {
+                        slot,
+                        rows: 1,
+                        prefill: false,
+                    });
+                }
+            }
+            let needed = self.model.step_blocks_needed(&ends);
+            let Some(mut available) = self.model.kv_free_blocks().checked_sub(needed) else {
+                self.preempt()?;
+                preempted = true;
+                continue;
+            };
+            let mut remaining = self.caps.max_rows - plan.len();
+            let cursor = self.prefill_cursor;
+            let mut runnable_prefill = false;
             for offset in 0..self.active.len() {
-                let slot = (self.prefill_cursor + offset) % self.active.len();
+                if remaining == 0 {
+                    break;
+                }
+                let slot = (cursor + offset) % self.active.len();
                 if let Some(r) = &self.active[slot]
                     && !r.outbox.blocked()
                     && r.is_prefill()
                 {
-                    let rows = r
-                        .prefill_remaining()
-                        .min(remaining)
-                        .min(self.caps.max_span_rows);
-                    plan.push(Planned {
-                        slot,
-                        rows,
-                        prefill: true,
-                    });
-                    self.prefill_cursor = (slot + 1) % self.active.len();
-                    break;
+                    runnable_prefill = true;
+                    let before = remaining;
+                    self.plan_slot(slot, &mut remaining, &mut available, &mut plan);
+                    if remaining < before {
+                        self.prefill_cursor = (slot + 1) % self.active.len();
+                    }
+                }
+            }
+            if plan.is_empty() && runnable_prefill {
+                self.preempt()?;
+                preempted = true;
+                continue;
+            }
+            if !preempted {
+                self.admit_new(&mut remaining, &mut available, &mut plan)?;
+            }
+            return Ok(plan);
+        }
+    }
+
+    fn admit_new(
+        &mut self,
+        remaining: &mut usize,
+        available: &mut usize,
+        plan: &mut Vec<Planned>,
+    ) -> Result<()> {
+        if *remaining == 0 || self.waiting.is_empty() || self.active.iter().all(Option::is_some) {
+            return Ok(());
+        }
+        // Protect the remaining chunks of already-admitted inputs, including
+        // replay. Their known ends include every span planned for this tick.
+        let known_ends: Vec<_> = self
+            .active
+            .iter()
+            .flatten()
+            .map(|r| (r.seq(), r.input.tokens.len()))
+            .collect();
+        let mut admission_budget = self
+            .model
+            .kv_free_blocks()
+            .saturating_sub(self.model.step_blocks_needed(&known_ends));
+        while *remaining > 0 && self.active.iter().any(Option::is_none) {
+            let Some(index) = self.waiting.iter().position(|w| !w.outbox().blocked()) else {
+                break;
+            };
+            if admission_budget == 0 {
+                self.metrics.admit_deferred_kv += 1;
+                break;
+            }
+            let waiting = &self.waiting[index];
+            let enabled = waiting.cache_enabled(self.cache_prompt);
+            let input = waiting.admission(self.model.as_ref(), enabled);
+            let preview = self.model.preview_admit(input);
+            if preview.required_blocks > admission_budget {
+                self.metrics.admit_deferred_kv += 1;
+                break;
+            }
+            let admitted = match self.model.admit(input) {
+                Ok(Some(admitted)) => admitted,
+                Ok(None) => break,
+                Err(AdmitError::Request(error)) => {
+                    let mut outbox = self.waiting.remove(index).unwrap().into_outbox();
+                    outbox.error(format!("batch admission failed: {error:#}"));
+                    self.terminal.push(outbox);
+                    continue;
+                }
+                Err(AdmitError::Worker(error)) => return Err(error),
+            };
+            let seq = admitted.seq;
+            let hits = admitted.cached_tokens;
+            let slot = usize::from(seq.slot);
+            let waiting = self.waiting.remove(index).unwrap();
+            match waiting.admit(admitted, enabled, self.codec, &self.info) {
+                Ok(request) => {
+                    self.active[slot] = Some(request);
+                    admission_budget -= preview.required_blocks;
+                    *available -= preview.immediate_blocks;
+                    self.metrics.tokens.cached += hits as u64;
+                    self.plan_slot(slot, remaining, available, plan);
+                    if let Some(start) = self.refill_started[slot].take() {
+                        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                        self.metrics.refills += 1;
+                        self.metrics.refill_ms += elapsed;
+                        self.metrics.refill_max_ms = self.metrics.refill_max_ms.max(elapsed);
+                    }
+                }
+                Err(outbox) => {
+                    self.model.release(seq)?;
+                    self.terminal.push(outbox);
                 }
             }
         }
-        plan
+        Ok(())
     }
 
     fn execute(&mut self, plan: &[Planned]) -> Result<()> {
@@ -254,6 +400,18 @@ impl<'a> Scheduler<'a> {
         let ms = (now - start).as_secs_f64() * 1000.;
         let out = match result {
             Ok(out) => out,
+            Err(StepError::Reservation(seq, error)) => {
+                ensure!(
+                    spans.iter().any(|span| span.seq == seq),
+                    "reservation failed for an unplanned sequence"
+                );
+                self.retire(
+                    usize::from(seq.slot),
+                    Some(format!("batch KV reservation failed: {error:#}")),
+                    now,
+                )?;
+                return Ok(());
+            }
             Err(StepError::Rejected(error)) => {
                 let message = format!("batch step rejected: {error:#}");
                 for work in plan {
@@ -272,17 +430,23 @@ impl<'a> Scheduler<'a> {
             "model step returned logits for the wrong batch"
         );
         self.metrics.record(plan, out.rows, out.bucket, ms);
-        for work in plan {
-            self.active[work.slot]
+        for &(seq, next) in &out.next_capture_at {
+            self.active[seq.slot as usize]
                 .as_mut()
                 .unwrap()
-                .advance(work.rows, ms, now);
+                .next_capture_at = next;
+        }
+        for work in plan {
+            let r = self.active[work.slot].as_mut().unwrap();
+            self.metrics.recomputed_rows +=
+                r.replay_until.saturating_sub(r.position).min(work.rows) as u64;
+            r.advance(work.rows, ms, now);
         }
         let mut errors = Vec::new();
         for (id, logits) in out.logits_rows() {
             let slot = usize::from(id.slot);
             let request = self.active[slot].as_mut().unwrap();
-            debug_assert_eq!(request.seq, id);
+            debug_assert_eq!(request.seq(), id);
             if !request.outbox.cancelled()
                 && let Err(error) = request.sample(logits, &self.info.eos_tokens, now)
             {
@@ -313,7 +477,9 @@ impl<'a> Scheduler<'a> {
             self.waiting.push_back(Waiting::new(queued, wake.clone()));
         }
         while let Some(waiting) = self.waiting.pop_front() {
-            self.reject(waiting, message.clone());
+            let mut outbox = waiting.into_outbox();
+            outbox.error(message.clone());
+            self.terminal.push(outbox);
         }
         self.publish(false);
     }
@@ -333,11 +499,12 @@ impl<'a> Scheduler<'a> {
                 self.waiting.push_back(Waiting::new(queued, wake.clone()));
             }
             let now = Instant::now();
-            let released = match self.reap(now).and_then(|released| {
-                self.admit()?;
-                Ok(released)
-            }) {
-                Ok(released) => released,
+            let preemptions = self.metrics.preemptions;
+            let (released, plan) = match self
+                .reap(now)
+                .and_then(|released| Ok((released, self.plan()?)))
+            {
+                Ok(result) => result,
                 Err(error) => {
                     self.poison(error, &mut rx, &wake);
                     continue;
@@ -348,12 +515,18 @@ impl<'a> Scheduler<'a> {
             if self.waiting.is_empty() {
                 self.refill_started.fill(None);
             }
-            let plan = self.plan();
-            self.publish(released);
+            self.publish(
+                released
+                    || preemptions != self.metrics.preemptions
+                    || plan.is_empty() && self.active.iter().all(Option::is_none),
+            );
             if !plan.is_empty() {
                 if let Err(error) = self.execute(&plan) {
                     self.poison(error, &mut rx, &wake);
                 }
+                continue;
+            }
+            if preemptions != self.metrics.preemptions {
                 continue;
             }
             let deadline = self
@@ -361,6 +534,7 @@ impl<'a> Scheduler<'a> {
                 .iter()
                 .flatten()
                 .map(|r| &r.outbox)
+                .chain(self.waiting.iter().map(Waiting::outbox))
                 .chain(&self.terminal)
                 .filter_map(Outbox::deadline)
                 .min();
@@ -375,3 +549,7 @@ impl<'a> Scheduler<'a> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

@@ -50,7 +50,7 @@ pub struct ModelArgs {
         global = true,
         env = "LLAMA_ARG_CTX_SIZE",
         default_value_t = 4096,
-        help = "KV capacity in tokens; 0 selects the required bench capacity or model limit"
+        help = "Maximum context tokens per request; with --parallel 1, 0 selects bench capacity or model limit"
     )]
     pub context: usize,
     #[arg(
@@ -69,13 +69,12 @@ pub struct ModelArgs {
         visible_alias = "swa-checkpoints",
         global = true,
         env = "LLAMA_ARG_CTX_CHECKPOINTS",
-        default_value_t = 32,
         allow_hyphen_values = true,
         value_parser = parse_checkpoint_capacity,
         overrides_with = "ctx_checkpoints",
-        help = "Maximum context checkpoints; 0 disables; also accepts -ctxcp"
+        help = "Maximum SSM checkpoints (default: 32 for --parallel 1, 8 shared slots otherwise); 0 or a negative value disables checkpoints; also accepts -ctxcp"
     )]
-    pub ctx_checkpoints: usize,
+    pub ctx_checkpoints: Option<usize>,
     #[arg(
         long = "checkpoint-min-step",
         global = true,
@@ -83,7 +82,7 @@ pub struct ModelArgs {
         default_value_t = 8192,
         value_parser = parse_checkpoint_min_step,
         overrides_with = "checkpoint_min_step",
-        help = "Minimum checkpoint spacing in tokens; 0 = no minimum; also accepts -cms"
+        help = "Minimum checkpoint spacing for --parallel 1 in tokens; 0 = no minimum; also accepts -cms"
     )]
     pub checkpoint_min_step: usize,
     #[arg(short = 't', long, global = true, default_value_t = 4)]
@@ -110,8 +109,18 @@ pub struct ModelArgs {
         help = "Losslessly compress all W8A8 linear weights; keep tiles raw unless they shrink. Reduces memory usage but greatly increases weight loading time. Preserves accuracy; inference may be slightly faster or slower"
     )]
     pub compress_w8a8: bool,
-    #[arg(long, global = true, default_value_t = 512)]
-    pub attention_tile: usize,
+    #[arg(
+        long,
+        global = true,
+        help = "Attention KV tile size (default: 128 with --parallel > 1, 512 with --parallel 1)"
+    )]
+    pub attention_tile: Option<usize>,
+    #[arg(
+        long,
+        global = true,
+        help = "Paged KV capacity for parallel serve or tune, in whole attention tiles (default: ctx-size times parallel, rounded up)"
+    )]
+    pub kv_pool_tokens: Option<usize>,
     #[arg(
         long,
         global = true,
@@ -214,7 +223,15 @@ fn parse_u32(s: &str) -> std::result::Result<u32, String> {
 impl ModelArgs {
     fn validate_command(&self, command: &Command) -> Result<()> {
         ensure!(self.parallel > 0, "parallel must be positive");
+        ensure!(
+            self.parallel > 1 || self.kv_pool_tokens.is_none(),
+            "kv-pool-tokens requires parallel > 1"
+        );
         if self.parallel > 1 {
+            ensure!(
+                self.context > 0,
+                "parallel inference requires a positive ctx-size"
+            );
             ensure!(
                 matches!(
                     command,
@@ -251,6 +268,31 @@ impl ModelArgs {
         Ok(())
     }
 
+    fn batch_config(
+        &self,
+        options: &ModelOptions,
+    ) -> Result<Option<crate::model::batch::BatchConfig>> {
+        if self.parallel == 1 {
+            return Ok(None);
+        }
+        let kv_pool_tokens = match self.kv_pool_tokens {
+            Some(tokens) => tokens,
+            None => options
+                .context
+                .saturating_mul(self.parallel)
+                .checked_next_multiple_of(options.attention_tile)
+                .context("automatic KV pool capacity exceeds the supported range")?,
+        };
+        let config = crate::model::batch::BatchConfig {
+            slots: self.parallel,
+            max_rows: self.chunk,
+            kv_pool_tokens,
+            ssm_checkpoints: options.checkpoints.capacity,
+        };
+        config.validate(options)?;
+        Ok(Some(config))
+    }
+
     pub fn options(&self) -> Result<ModelOptions> {
         let speculation = SpeculativeConfig {
             kind: self.spec_type,
@@ -264,8 +306,23 @@ impl ModelArgs {
             .model
             .clone()
             .context("provide --model or set RKNPU_MODEL")?;
-        if self.chunk == 0 || self.threads == 0 || self.attention_tile == 0 {
-            bail!("ubatch-size, threads and attention-tile must be positive");
+        let attention_tile =
+            self.attention_tile
+                .unwrap_or(if self.parallel > 1 { 128 } else { 512 });
+        ensure!(
+            self.chunk > 0 && self.threads > 0,
+            "ubatch-size and threads must be positive"
+        );
+        if self.parallel > 1 {
+            ensure!(
+                matches!(attention_tile, 128 | 256 | 512),
+                "parallel attention-tile must be 128, 256 or 512"
+            );
+        } else {
+            ensure!(
+                matches!(attention_tile, 256 | 512 | 1024 | 2048 | 4096),
+                "single-slot attention-tile must be 256, 512, 1024, 2048 or 4096"
+            );
         }
         let context = if self.context == 0 {
             let config: serde_json::Value =
@@ -293,10 +350,12 @@ impl ModelArgs {
             tune_search: false,
             compress_w8a8: self.compress_w8a8,
             tune_cache,
-            attention_tile: self.attention_tile,
+            attention_tile,
             vision_dtype: self.vision_dtype,
             checkpoints: crate::model::CheckpointOptions {
-                capacity: self.ctx_checkpoints,
+                capacity: self
+                    .ctx_checkpoints
+                    .unwrap_or(if self.parallel > 1 { 8 } else { 32 }),
                 min_step: self.checkpoint_min_step,
             },
             experts: crate::model::experts::Options {
@@ -670,11 +729,8 @@ pub async fn execute(cli: Cli) -> Result<()> {
     } else {
         None
     };
-    let batch = (model_args.parallel > 1).then_some(crate::model::batch::BatchConfig {
-        slots: model_args.parallel,
-        max_rows: model_args.chunk,
-    });
     let options = model_args.options()?;
+    let batch = model_args.batch_config(&options)?;
     match cli.command {
         Command::Models => unreachable!("handled before model options"),
         Command::Inspect => {
@@ -808,7 +864,7 @@ pub async fn execute(cli: Cli) -> Result<()> {
             ..
         } => {
             let engine = if let Some(batch) = batch {
-                Engine::start_batch(options, batch)?
+                Engine::start_batch_with_cache_prompt(options, batch, cache_prompt)?
             } else {
                 Engine::start_with_cache_prompt(options, cache_prompt)?
             };
@@ -947,9 +1003,13 @@ mod tests {
     fn checkpoint_flags_accept_upstream_aliases_and_disable_values() {
         for name in ["--ctx-checkpoints", "--swa-checkpoints", "-ctxcp"] {
             for (value, capacity) in [("4", 4), ("0", 0), ("-1", 0)] {
-                let cli = parse(&["infer", name, value, "serve", "-cms", "0"]);
-                assert_eq!(cli.model.ctx_checkpoints, capacity);
-                assert_eq!(cli.model.checkpoint_min_step, 0);
+                for parallel in ["1", "2"] {
+                    let cli = parse(&[
+                        "infer", "-m", "dummy", name, value, "serve", "-np", parallel, "-cms", "0",
+                    ]);
+                    assert_eq!(cli.model.options().unwrap().checkpoints.capacity, capacity);
+                    assert_eq!(cli.model.checkpoint_min_step, 0);
+                }
             }
         }
         let cli = parse(&[
@@ -964,7 +1024,7 @@ mod tests {
             "-cms",
             "256",
         ]);
-        assert_eq!(cli.model.ctx_checkpoints, 4);
+        assert_eq!(cli.model.ctx_checkpoints, Some(4));
         assert_eq!(cli.model.checkpoint_min_step, 256);
         assert!(
             Cli::try_parse_from(llama_args(["infer", "serve", "-cms", "-1"].map(Into::into)))
@@ -1347,6 +1407,107 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn checkpoint_environment_and_mode_defaults() -> Result<()> {
+        // Clap reads the process environment when building its command. Isolate
+        // the cases so other parallel CLI tests keep their own defaults.
+        const CASE: &str = "RKNPU_TEST_CHECKPOINT_ENV";
+        const ENV: &str = "LLAMA_ARG_CTX_CHECKPOINTS";
+        if let Some(case) = std::env::var_os(CASE) {
+            let expected = case.to_str().unwrap().parse::<usize>().ok();
+            for (parallel, default) in [("1", 32), ("2", 8)] {
+                let cli = parse(&["infer", "-m", "dummy", "serve", "-np", parallel]);
+                assert_eq!(
+                    cli.model.options()?.checkpoints.capacity,
+                    expected.unwrap_or(default)
+                );
+                let cli = parse(&[
+                    "infer", "-m", "dummy", "serve", "-np", parallel, "-ctxcp", "2",
+                ]);
+                assert_eq!(cli.model.options()?.checkpoints.capacity, 2);
+            }
+            return Ok(());
+        }
+        for (value, expected) in [
+            (None, "default"),
+            (Some("5"), "5"),
+            (Some("0"), "0"),
+            (Some("-1"), "0"),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe()?);
+            cmd.args([
+                "--exact",
+                "cli::tests::checkpoint_environment_and_mode_defaults",
+            ])
+            .env_remove(ENV)
+            .env(CASE, expected);
+            if let Some(value) = value {
+                cmd.env(ENV, value);
+            }
+            assert!(cmd.status()?.success());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "infer",
+                "serve",
+                "--parallel",
+                "2",
+                "--prefix-cache-mib",
+                "1"
+            ])
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paged_batch_options_share_serve_and_tune_defaults() -> Result<()> {
+        for command in ["serve", "tune"] {
+            let cli = parse(&["infer", "-m", "test", command, "-np", "3", "-c", "513"]);
+            cli.model.validate_command(&cli.command)?;
+            let options = cli.model.options()?;
+            let config = cli.model.batch_config(&options)?.unwrap();
+            assert_eq!(options.attention_tile, 128);
+            assert_eq!(config.kv_pool_tokens, 1664);
+            assert_eq!(config.ssm_checkpoints, 8);
+            let cli = parse(&[
+                "infer",
+                "-m",
+                "test",
+                command,
+                "-np",
+                "2",
+                "--kv-pool-tokens",
+                "256",
+                "--attention-tile",
+                "256",
+                "--ctx-checkpoints",
+                "0",
+            ]);
+            let cfg = cli.model.batch_config(&cli.model.options()?)?.unwrap();
+            assert_eq!((cfg.kv_pool_tokens, cfg.ssm_checkpoints), (256, 0));
+        }
+        for extra in [
+            vec!["--kv-pool-tokens", "0"],
+            vec!["--attention-tile", "128"],
+            vec!["-np", "2", "-c", "0"],
+            vec!["-np", "2", "--kv-pool-tokens", "0"],
+            vec!["-np", "2", "--kv-pool-tokens", "129"],
+            vec!["-np", "2", "--kv-pool-tokens", "2147483648"],
+            vec!["-np", "2", "--attention-tile", "1024"],
+        ] {
+            let mut args = vec!["infer", "-m", "test", "serve"];
+            args.extend(extra);
+            let cli = parse(&args);
+            let result = cli
+                .model
+                .validate_command(&cli.command)
+                .and_then(|_| cli.model.batch_config(&cli.model.options()?));
+            assert!(result.is_err(), "{args:?}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -101,6 +101,7 @@ impl Backend {
             padding: LinearPadding::default(),
             moe_work: BTreeMap::new(),
             attention,
+            kv_pool: None,
             material,
             w8_partitions: source.w8_partitions.clone(),
             w8_strategies: source.w8_strategies.clone(),

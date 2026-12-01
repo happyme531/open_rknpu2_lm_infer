@@ -32,6 +32,7 @@ pub(super) fn run(
         );
         let model = batch::load(options, config)?;
         json!({"mode": "text", "parallel": config.slots, "ubatch_size": config.max_rows,
+            "kv_pool_tokens": config.kv_pool_tokens, "ssm_checkpoints": config.ssm_checkpoints,
             "batches": config.decoder_buckets(), "head_batches": config.head_buckets(), "stats": model.stats()})
     } else {
         text_profiles(options, batches)?

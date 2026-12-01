@@ -1,7 +1,12 @@
 //! Fixed sequence slots and the model-facing step contract.
 use super::{ModelInfo, ModelOptions, SpeculativeType};
+use crate::input::{PreparedInput, RowIdentity};
 use crate::npu::{self, Attention, Backend};
+mod kv_pool;
+pub(super) mod ssm_pool;
 use anyhow::{Context, Result, ensure};
+pub(crate) use kv_pool::BlockHash;
+use kv_pool::{BlockId, KvBlockManager};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ops::Range, time::Instant};
 
@@ -9,6 +14,8 @@ use std::{collections::BTreeMap, ops::Range, time::Instant};
 pub struct BatchConfig {
     pub slots: usize,
     pub max_rows: usize,
+    pub kv_pool_tokens: usize,
+    pub ssm_checkpoints: usize,
 }
 
 impl BatchConfig {
@@ -24,6 +31,17 @@ impl BatchConfig {
         ensure!(
             options.speculation.kind == SpeculativeType::None,
             "batch mode requires spec-type=none"
+        );
+        ensure!(options.context > 0, "ctx-size must be positive");
+        ensure!(
+            self.kv_pool_tokens > 0
+                && matches!(options.attention_tile, 128 | 256 | 512)
+                && self.kv_pool_tokens.is_multiple_of(options.attention_tile),
+            "kv-pool-tokens must be a positive multiple of the attention tile (128, 256 or 512)"
+        );
+        ensure!(
+            self.kv_pool_tokens <= i32::MAX as usize,
+            "kv-pool-tokens exceeds the supported range"
         );
         Ok(())
     }
@@ -66,11 +84,30 @@ pub struct Span<'a> {
     pub logits: bool,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub enum Admission {
-    Ready(SeqId),
-    Wait,
-    CannotFit,
+#[derive(Clone, Copy, Debug)]
+pub struct AdmitPreview {
+    pub hit_pages: usize,
+    /// Free blocks needed to fit the complete known input, including dormant hits.
+    pub required_blocks: usize,
+    /// Free blocks consumed immediately by admission (dormant hits + first private page).
+    pub immediate_blocks: usize,
+}
+
+impl AdmitPreview {
+    pub(super) fn new(hit_pages: usize, dormant_hits: usize, input_pages: usize) -> Self {
+        Self {
+            hit_pages,
+            required_blocks: dormant_hits + input_pages.saturating_sub(hit_pages).max(1),
+            immediate_blocks: dormant_hits + 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AdmittedSlot {
+    pub seq: SeqId,
+    pub cached_tokens: usize,
+    pub next_capture_at: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,18 +115,22 @@ pub struct BatchCapabilities {
     pub max_slots: usize,
     pub max_rows: usize,
     pub max_span_rows: usize,
+    pub page_size: usize,
+    pub kv_pool_tokens: usize,
     pub vision: bool,
 }
 
 #[derive(Debug)]
 pub enum StepError {
     Rejected(anyhow::Error),
+    Reservation(SeqId, anyhow::Error),
     Device(anyhow::Error),
 }
 
 pub struct StepOutput<'a> {
     pub rows: usize,
     pub bucket: usize,
+    pub next_capture_at: Vec<(SeqId, Option<usize>)>,
     sequences: Vec<SeqId>,
     logits: &'a [f32],
     vocab_size: usize,
@@ -102,22 +143,28 @@ impl<'a> StepOutput<'a> {
         logits: &'a [f32],
         vocab_size: usize,
     ) -> Result<Self> {
+        let bucket = Self::validate(rows, sequences.len(), logits, vocab_size)?;
+        Ok(Self {
+            rows,
+            bucket,
+            next_capture_at: Vec::new(),
+            sequences,
+            logits,
+            vocab_size,
+        })
+    }
+
+    fn validate(rows: usize, sequences: usize, logits: &[f32], vocab_size: usize) -> Result<usize> {
         let bucket = npu::bucket(rows).context("invalid model step size")?;
         ensure!(
-            vocab_size > 0 && sequences.len().checked_mul(vocab_size) == Some(logits.len()),
+            vocab_size > 0 && sequences.checked_mul(vocab_size) == Some(logits.len()),
             "batched logits do not match the selected sequences"
         );
         ensure!(
             logits.iter().all(|value| value.is_finite()),
             "nonfinite batched logits"
         );
-        Ok(Self {
-            rows,
-            bucket,
-            sequences,
-            logits,
-            vocab_size,
-        })
+        Ok(bucket)
     }
 
     pub fn logits_rows(&self) -> impl Iterator<Item = (SeqId, &[f32])> + '_ {
@@ -128,16 +175,77 @@ impl<'a> StepOutput<'a> {
     }
 }
 
+/// Immutable lookup material for one waiting history. A disabled cache needs
+/// only the row count for capacity planning.
+pub struct AdmissionInput {
+    tokens: usize,
+    page_size: usize,
+    hashes: Option<Vec<BlockHash>>,
+}
+
+impl AdmissionInput {
+    pub fn token_count(&self) -> usize {
+        self.tokens
+    }
+
+    pub fn new(input: &PreparedInput, page_size: usize, enabled: bool) -> Self {
+        Self::from_rows(input.tokens.len(), page_size, enabled, |i| input.row(i))
+    }
+
+    fn from_rows(
+        tokens: usize,
+        page_size: usize,
+        enabled: bool,
+        row: impl Fn(usize) -> RowIdentity,
+    ) -> Self {
+        let hashes = enabled.then(|| {
+            let mut hashes = Vec::with_capacity(tokens / page_size);
+            for page in 0..tokens / page_size {
+                let mut digest = kv_pool::PageHasher::new(hashes.last().copied(), page_size);
+                for i in page * page_size..(page + 1) * page_size {
+                    let r = row(i);
+                    digest.append(r.token, r.position, r.image);
+                }
+                hashes.push(digest.finish());
+            }
+            hashes
+        });
+        Self {
+            tokens,
+            page_size,
+            hashes,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum AdmitError {
+    Request(anyhow::Error),
+    Worker(anyhow::Error),
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request(e) | Self::Worker(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+impl std::error::Error for AdmitError {}
+
 pub trait BatchModel {
     fn info(&self) -> &ModelInfo;
     fn capabilities(&self) -> BatchCapabilities;
-    fn try_admit(&mut self, total_tokens: usize) -> Admission;
+    fn kv_free_blocks(&self) -> usize;
+    fn prepare_admission(&self, input: &PreparedInput, enabled: bool) -> AdmissionInput {
+        AdmissionInput::new(input, self.capabilities().page_size, enabled)
+    }
+    fn preview_admit(&self, input: &AdmissionInput) -> AdmitPreview;
+    fn admit(&mut self, input: &AdmissionInput) -> Result<Option<AdmittedSlot>, AdmitError>;
+    /// Each end position is exclusive and measured in tokens.
+    fn step_blocks_needed(&self, spans: &[(SeqId, usize)]) -> usize;
+    fn execute_step(&mut self, spans: &[Span<'_>]) -> StepResult<StepOutput<'_>>;
     fn release(&mut self, seq: SeqId) -> Result<()>;
-    /// Execute one step and return one logits row per selected span, in input order.
-    fn execute_step(
-        &mut self,
-        spans: &[Span<'_>],
-    ) -> std::result::Result<StepOutput<'_>, StepError>;
     fn stats(&self) -> Value;
 }
 
@@ -160,214 +268,7 @@ impl<'a, 'input> StepLayout<'a, 'input> {
     }
 }
 
-pub(super) struct SeqPool<S> {
-    default_seq: Option<S>,
-    slots: Vec<S>,
-    ledger: Vec<Slot>,
-    context: usize,
-    config: Option<BatchConfig>,
-    poisoned: bool,
-    resets: u64,
-    reset_ms: f64,
-    max_reset_ms: f64,
-}
-
-#[derive(Default)]
-struct Slot {
-    generation: u32,
-    limit: Option<usize>,
-}
-
-impl<S> SeqPool<S> {
-    pub fn new(mut states: Vec<S>, context: usize, config: Option<BatchConfig>) -> Self {
-        let default_seq = if config.is_none() { states.pop() } else { None };
-        let ledger = (0..states.len()).map(|_| Slot::default()).collect();
-        Self {
-            default_seq,
-            slots: states,
-            ledger,
-            context,
-            config,
-            poisoned: false,
-            resets: 0,
-            reset_ms: 0.0,
-            max_reset_ms: 0.0,
-        }
-    }
-
-    pub fn single(&self) -> &S {
-        self.default_seq.as_ref().expect("single-request model")
-    }
-
-    pub fn single_mut(&mut self) -> &mut S {
-        self.default_seq.as_mut().expect("single-request model")
-    }
-
-    pub fn states(&self) -> impl Iterator<Item = &S> {
-        self.default_seq.iter().chain(&self.slots)
-    }
-
-    pub fn capabilities(&self, max_span_rows: usize) -> BatchCapabilities {
-        let config = self.config.expect("batch model");
-        BatchCapabilities {
-            max_slots: config.slots,
-            max_rows: config.max_rows,
-            max_span_rows,
-            vision: false,
-        }
-    }
-
-    pub fn try_admit(&mut self, total_tokens: usize) -> Admission {
-        if self.poisoned || total_tokens == 0 || total_tokens > self.context {
-            return Admission::CannotFit;
-        }
-        let Some((slot, entry)) = self
-            .ledger
-            .iter_mut()
-            .enumerate()
-            .find(|(_, e)| e.limit.is_none())
-        else {
-            return Admission::Wait;
-        };
-        entry.generation = entry.generation.wrapping_add(1);
-        entry.limit = Some(total_tokens);
-        Admission::Ready(SeqId {
-            slot: slot as u16,
-            generation: entry.generation,
-        })
-    }
-
-    fn slot(&self, id: SeqId) -> Result<(usize, usize)> {
-        let slot = usize::from(id.slot);
-        let entry = self.ledger.get(slot).context("invalid sequence slot")?;
-        ensure!(
-            entry.generation == id.generation,
-            "stale sequence generation"
-        );
-        Ok((slot, entry.limit.context("sequence slot is free")?))
-    }
-
-    pub fn release(&mut self, seq: SeqId, reset: impl FnOnce(&mut S) -> Result<()>) -> Result<()> {
-        // Only healthy slots are recycled. A partially executed step stops the worker.
-        ensure!(!self.poisoned, "batch model is poisoned");
-        let (slot, _) = self.slot(seq)?;
-        let start = Instant::now();
-        let result = reset(&mut self.slots[slot]);
-        self.poison(result)?;
-        self.ledger[slot].limit = None;
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        self.resets += 1;
-        self.reset_ms += elapsed;
-        self.max_reset_ms = self.max_reset_ms.max(elapsed);
-        Ok(())
-    }
-
-    pub fn layout<'a, 'input>(
-        &self,
-        spans: &'a [Span<'input>],
-        chunk: usize,
-        vocab: usize,
-        position: impl Fn(&S) -> usize,
-        rope_position: impl Fn(&S) -> usize,
-    ) -> StepResult<StepLayout<'a, 'input>> {
-        if self.poisoned {
-            return Err(StepError::Device(anyhow::anyhow!(
-                "batch model is poisoned"
-            )));
-        }
-        let validate = || -> Result<StepLayout<'a, 'input>> {
-            let config = self.config.expect("batch model");
-            ensure!(
-                !spans.is_empty() && spans.len() <= config.slots,
-                "invalid span count"
-            );
-            let mut total = 0;
-            let mut used = [false; 256];
-            let mut placed = Vec::with_capacity(spans.len());
-            for span in spans {
-                let (slot, limit) = self.slot(span.seq)?;
-                ensure!(
-                    !std::mem::replace(&mut used[slot], true),
-                    "duplicate sequence in step"
-                );
-                let seq = &self.slots[slot];
-                let len = span.tokens.len();
-                ensure!(
-                    span.start == position(seq),
-                    "span starts at the wrong sequence position"
-                );
-                ensure!(
-                    (1..=chunk).contains(&len) && len <= limit - span.start,
-                    "span exceeds sequence or ubatch capacity"
-                );
-                ensure!(
-                    span.tokens.iter().all(|&t| (t as usize) < vocab),
-                    "span token outside vocabulary"
-                );
-                ensure!(span.embeddings.is_empty(), "batch mode accepts text spans");
-                let rope = rope_position(seq);
-                ensure!(
-                    span.positions.len() == len
-                        && span
-                            .positions
-                            .iter()
-                            .enumerate()
-                            .all(|(i, p)| *p == [rope + i; 3]),
-                    "span positions do not match the text sequence"
-                );
-                let end = total + len;
-                placed.push(PlacedSpan {
-                    span,
-                    rows: total..end,
-                    slot,
-                });
-                total = end;
-            }
-            ensure!(
-                total <= config.max_rows,
-                "step exceeds the ubatch-size token limit"
-            );
-            Ok(StepLayout {
-                spans: placed,
-                rows: total,
-            })
-        };
-        validate().map_err(StepError::Rejected)
-    }
-
-    pub fn state(&self, placed: &PlacedSpan<'_, '_>) -> &S {
-        &self.slots[placed.slot]
-    }
-
-    pub fn complete_step<'a>(
-        &mut self,
-        layout: StepLayout<'_, '_>,
-        execution: Result<()>,
-        logits: &'a [f32],
-        vocab_size: usize,
-        advance: impl Fn(&mut S, &Span<'_>),
-    ) -> StepResult<StepOutput<'a>> {
-        let result = execution.and_then(|()| {
-            let sequences = layout.head_rows().map(|placed| placed.span.seq).collect();
-            StepOutput::new(layout.rows, sequences, logits, vocab_size)
-        });
-        let output = self.poison(result).map_err(StepError::Device)?;
-        for placed in layout.spans {
-            advance(&mut self.slots[placed.slot], placed.span);
-        }
-        Ok(output)
-    }
-
-    fn poison<T>(&mut self, result: Result<T>) -> Result<T> {
-        self.poisoned |= result.is_err();
-        result
-    }
-
-    pub fn reset_stats(&self) -> Value {
-        json!({"slot_resets": self.resets, "slot_reset_ms": self.reset_ms,
-            "slot_reset_max_ms": self.max_reset_ms})
-    }
-}
+pub(super) mod runtime;
 
 pub(super) fn prepare(
     config: BatchConfig,
@@ -404,29 +305,47 @@ pub(super) fn kv_tail_budget(options: &ModelOptions, kh: usize, dimension: usize
     rows * kh * (dimension + 32) * 2
 }
 
+pub(super) fn kv_budget(
+    options: &ModelOptions,
+    config: Option<BatchConfig>,
+    geometry: (usize, usize, usize, f32),
+) -> Result<usize> {
+    let (qh, kh, d, scale) = geometry;
+    let Some(config) = config else {
+        return Ok(Backend::attention_cache_bytes(options, qh, kh, d, scale)? as usize);
+    };
+    let payload = config.kv_pool_tokens * kh * (2 * d + 32) * 2;
+    Ok(payload + kv_tail_budget(options, kh, d) * config.slots)
+}
+
 pub(super) fn reserve_cache(
     backend: &Backend,
+    config: BatchConfig,
+    tile: usize,
     slot: usize,
     layer: usize,
-    qh: usize,
-    kh: usize,
-    dimension: usize,
-    scale: f32,
+    geometry: (usize, usize, usize, f32),
 ) -> Result<Attention> {
-    backend
-        .reserved_attention(qh, kh, dimension, scale)
-        .with_context(|| {
-            format!(
-                "reserve KV for slot {slot}, layer {layer}, IOMMU domain {}",
-                backend.domain_id()
-            )
-        })
+    let (qh, kh, dimension, scale) = geometry;
+    let pages = if slot == 0 {
+        config.kv_pool_tokens / tile
+    } else {
+        0
+    };
+    let cache = backend.pooled_attention(qh, kh, dimension, scale, pages, config.kv_pool_tokens);
+    cache.with_context(|| {
+        format!(
+            "reserve KV for slot {slot}, layer {layer}, IOMMU domain {}",
+            backend.domain_id()
+        )
+    })
 }
 
 pub(super) fn memory_stats(
     mut stats: Value,
     slots: impl IntoIterator<Item = (Vec<(u32, u64, u64)>, usize)>,
     reset_stats: Value,
+    backends: &[Backend],
 ) -> Value {
     let mut domain_kv = BTreeMap::<u32, u64>::new();
     let mut sequences = Vec::new();
@@ -441,10 +360,28 @@ pub(super) fn memory_stats(
         sequences.push(json!({"kv_payload_bytes": kv_bytes,
             "kv_cpu_metadata_bytes_estimate": kv_cpu_bytes, "recurrent_state_bytes": state_bytes}));
     }
+    let mut pool_bytes = 0;
     if let Some(domains) = stats["domains"].as_array_mut() {
         for domain in domains {
             let id = domain["iommu_domain_id"].as_u64().unwrap() as u32;
-            let kv = domain_kv.get(&id).copied().unwrap_or_default();
+            let mut kv = domain_kv.get(&id).copied().unwrap_or_default();
+            let mut unallocated_kv = 0;
+            if let Some(pool) = backends
+                .iter()
+                .find(|b| b.domain_id() == id)
+                .and_then(Backend::kv_pool_info)
+            {
+                let capacity_bytes = pool.max_pages * pool.page_bytes;
+                unallocated_kv = capacity_bytes.saturating_sub(pool.allocated_bytes);
+                pool_bytes += pool.allocated_bytes;
+                kv += pool.allocated_bytes;
+                domain["kv_pool"] = json!({
+                    "max_pages": pool.max_pages, "allocated_pages": pool.allocated_pages,
+                    "free_pages": pool.free_pages, "allocated_bytes": pool.allocated_bytes,
+                    "capacity_bytes": capacity_bytes,
+                    "iommu_domain_id": id,
+                });
+            }
             let known = kv
                 + domain["weight_payload_bytes"].as_u64().unwrap_or_default()
                 + domain["linear_device_workspace_bytes"]
@@ -457,7 +394,8 @@ pub(super) fn memory_stats(
             domain["kv_payload_bytes"] = json!(kv);
             domain["known_device_payload_bytes"] = json!(known);
             domain["iova_budget_bytes"] = json!(limit);
-            domain["iova_headroom_estimate_bytes"] = json!(limit.saturating_sub(known));
+            domain["iova_headroom_estimate_bytes"] =
+                json!(limit.saturating_sub(known + unallocated_kv));
         }
     }
     for key in [
@@ -472,6 +410,8 @@ pub(super) fn memory_stats(
                 .sum::<u64>()
         );
     }
+    stats["kv_payload_bytes"] =
+        json!(stats["kv_payload_bytes"].as_u64().unwrap_or_default() + pool_bytes);
     stats["slots"] = json!(sequences);
     stats["slot_reset"] = reset_stats;
     stats
@@ -519,10 +459,26 @@ pub(super) fn report(model: &dyn BatchModel) -> Result<()> {
         stats["kv_cpu_metadata_bytes_estimate"],
         stats["recurrent_state_bytes"],
     );
+    let prefix = &stats["batch_prefix"];
+    let domains = stats["domains"].as_array().unwrap();
+    let capacity_bytes: u64 = domains
+        .iter()
+        .filter_map(|d| d["kv_pool"]["capacity_bytes"].as_u64())
+        .sum();
+    eprintln!(
+        "  KV block pool: kv_pool_tokens={}, total_blocks={}, page_size={}, capacity={} B (lazy)",
+        prefix["kv_pool_tokens"], prefix["total_blocks"], prefix["page_size"], capacity_bytes
+    );
+    if let Some(ssm) = prefix.get("ssm_pool") {
+        eprintln!(
+            "  SSM checkpoint pool: capacity={} slots ({} B/slot, max={} B, allocated={}, lazy)",
+            ssm["total_slots"], ssm["slot_bytes"], ssm["capacity_bytes"], ssm["allocated_slots"]
+        );
+    }
     for (slot, bytes) in stats["slots"].as_array().unwrap().iter().enumerate() {
         eprintln!("  Slot {slot}: {bytes}");
     }
-    for domain in stats["domains"].as_array().unwrap() {
+    for domain in domains {
         eprintln!(
             "  IOMMU domain {}: KV={} B, weights={} B, Linear work={} B, Attention work estimate={} B, IOVA budget={} B, estimated headroom={} B",
             domain["iommu_domain_id"],
@@ -533,6 +489,17 @@ pub(super) fn report(model: &dyn BatchModel) -> Result<()> {
             domain["iova_budget_bytes"],
             domain["iova_headroom_estimate_bytes"],
         );
+        if let Some(pool) = domain.get("kv_pool") {
+            eprintln!(
+                "    KV pool capacity: {} pages ({} B), allocated: {} pages ({} B), slot tails: {} B",
+                pool["max_pages"],
+                pool["capacity_bytes"],
+                pool["allocated_pages"],
+                pool["allocated_bytes"],
+                domain["kv_payload_bytes"].as_u64().unwrap()
+                    - pool["allocated_bytes"].as_u64().unwrap(),
+            );
+        }
         ensure!(
             domain["iova_headroom_estimate_bytes"].as_u64().unwrap() > 0,
             "batch payload exceeds IOVA budget in domain {}",

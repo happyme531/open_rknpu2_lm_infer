@@ -1,59 +1,80 @@
 use super::{
     decoder::{Execution, LayerSeqState, MixerSpan},
-    runtime::Qwen35,
+    runtime::{Qwen35, SeqState},
     timings::Phase,
 };
+use crate::model::batch::ssm_pool::SsmCheckpointPool;
 use crate::{
     model::{
         ModelInfo,
         batch::{
-            self, Admission, BatchCapabilities, BatchModel, SeqId, Span, StepLayout, StepOutput,
-            StepResult,
+            self, Span, StepLayout,
+            runtime::{BatchBackend, BatchState, SeqPool},
         },
     },
+    npu::Attention,
     ops::norm,
 };
 use anyhow::Result;
 use serde_json::Value;
 use std::time::Instant;
 
-impl BatchModel for Qwen35 {
-    fn info(&self) -> &ModelInfo {
+impl BatchState for SeqState {
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn rope_position(&self) -> usize {
+        self.next_rope_position
+    }
+
+    fn set_position(&mut self, position: usize) {
+        self.position = position;
+        self.next_rope_position = position;
+    }
+
+    fn advance(&mut self, span: &Span<'_>) {
+        self.advance(span.positions);
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.reset()
+    }
+
+    fn visit_kv(&self, mut visit: impl FnMut(&Attention) -> Result<()>) -> Result<()> {
+        for layer in self.mixers.iter() {
+            if let LayerSeqState::Attention(cache) = &*layer {
+                visit(cache)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BatchBackend for Qwen35 {
+    type State = SeqState;
+    type Checkpoints = SsmCheckpointPool<SeqState>;
+
+    fn model_info(&self) -> &ModelInfo {
         &self.info
     }
-
-    fn capabilities(&self) -> BatchCapabilities {
-        self.sequences.capabilities(self.options.chunk)
+    fn chunk(&self) -> usize {
+        self.options.chunk
+    }
+    fn pool(&self) -> &SeqPool<SeqState, SsmCheckpointPool<SeqState>> {
+        &self.sequences
+    }
+    fn pool_mut(&mut self) -> &mut SeqPool<SeqState, SsmCheckpointPool<SeqState>> {
+        &mut self.sequences
+    }
+    fn forward(&mut self, layout: &StepLayout<'_, '_>) -> Result<()> {
+        self.step(layout)
+    }
+    fn step_logits(&self) -> &[f32] {
+        &self.logits
     }
 
-    fn try_admit(&mut self, total_tokens: usize) -> Admission {
-        self.sequences.try_admit(total_tokens)
-    }
-
-    fn release(&mut self, seq: SeqId) -> Result<()> {
-        self.sequences
-            .release(seq, |state| state.reset(|cache| cache.truncate(0)))
-    }
-
-    fn execute_step(&mut self, spans: &[Span<'_>]) -> StepResult<StepOutput<'_>> {
-        let layout = self.sequences.layout(
-            spans,
-            self.options.chunk,
-            self.info.vocab_size,
-            |s| s.position,
-            |s| s.next_rope_position,
-        )?;
-        let execution = self.step(&layout);
-        self.sequences.complete_step(
-            layout,
-            execution,
-            &self.logits,
-            self.info.vocab_size,
-            |state, span| state.advance(span.positions),
-        )
-    }
-
-    fn stats(&self) -> Value {
+    fn model_stats(&self) -> Value {
         let mut stats = batch::memory_stats(
             crate::model::metrics::backend_stats(&self.backends, self.weights.head.backend()),
             self.sequences.states().map(|seq| {
@@ -74,6 +95,7 @@ impl BatchModel for Qwen35 {
                 (caches, bytes)
             }),
             self.sequences.reset_stats(),
+            &self.backends,
         );
         stats["gdn_workspace"] = self.work.recurrent.backend_stats();
         stats["cpu_scratch_bytes"] =
@@ -83,6 +105,11 @@ impl BatchModel for Qwen35 {
 }
 
 impl Qwen35 {
+    #[cfg(all(test, feature = "model-qwen35"))]
+    pub(crate) fn use_cpu_gdn_for_test(&mut self) {
+        self.work.recurrent = crate::layers::gated_delta::Scratch::default();
+    }
+
     fn step(&mut self, layout: &StepLayout<'_, '_>) -> Result<()> {
         let weights = &mut self.weights;
         let work = &mut self.work;
