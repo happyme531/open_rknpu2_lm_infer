@@ -61,6 +61,10 @@ impl Outbox {
         }
     }
 
+    pub fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire) || self.tx.is_closed()
     }

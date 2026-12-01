@@ -393,9 +393,14 @@ impl<S: BatchState, C: Checkpoints<S>> SeqPool<S, C> {
         for i in span.start..end {
             let page = i / self.tile;
             let offset = i - span.start;
+            let image = span
+                .embeddings
+                .iter()
+                .find(|s| (s.row_offset..s.row_offset + s.rows).contains(&offset))
+                .map(|s| (s.image_id, s.image_token_offset + (offset - s.row_offset)));
             cache
                 .tail
-                .append(span.tokens[offset], span.positions[offset], None);
+                .append(span.tokens[offset], span.positions[offset], image);
             if (i + 1).is_multiple_of(self.tile) {
                 let hash = cache.tail.finish();
                 cache.hashes.push(hash);
@@ -433,6 +438,7 @@ impl<S: BatchState, C: Checkpoints<S>> SeqPool<S, C> {
         spans: &'a [Span<'input>],
         chunk: usize,
         vocab: usize,
+        vision: Option<(usize, usize)>,
     ) -> StepResult<StepLayout<'a, 'input>> {
         if self.poisoned {
             return Err(StepError::Device(anyhow::anyhow!(
@@ -469,17 +475,40 @@ impl<S: BatchState, C: Checkpoints<S>> SeqPool<S, C> {
                     span.tokens.iter().all(|&t| (t as usize) < vocab),
                     "span token outside vocabulary"
                 );
-                ensure!(span.embeddings.is_empty(), "batch mode accepts text spans");
-                let rope = seq.rope_position();
-                ensure!(
-                    span.positions.len() == len
-                        && span
-                            .positions
-                            .iter()
-                            .enumerate()
-                            .all(|(i, p)| *p == [rope + i; 3]),
-                    "span positions do not match the text sequence"
-                );
+                ensure!(span.positions.len() == len, "span position count mismatch");
+                if let Some((hidden, max_pos)) = vision {
+                    ensure!(
+                        span.positions.iter().flatten().all(|&p| p < max_pos),
+                        "span RoPE coordinate out of range"
+                    );
+                    let mut end = 0;
+                    for slice in span.embeddings {
+                        ensure!(
+                            slice.row_offset >= end
+                                && slice.rows > 0
+                                && slice
+                                    .row_offset
+                                    .checked_add(slice.rows)
+                                    .is_some_and(|n| n <= len)
+                                && slice.image_token_offset.checked_add(slice.rows).is_some()
+                                && slice.rows.checked_mul(hidden) == Some(slice.values.len())
+                                && slice.values.iter().all(|x| x.is_finite()),
+                            "invalid visual embedding slice"
+                        );
+                        end = slice.row_offset + slice.rows;
+                    }
+                } else {
+                    let rope = seq.rope_position();
+                    ensure!(
+                        span.embeddings.is_empty()
+                            && span
+                                .positions
+                                .iter()
+                                .enumerate()
+                                .all(|(i, p)| *p == [rope + i; 3]),
+                        "span positions do not match the text sequence"
+                    );
+                }
                 let end = total + len;
                 placed.push(PlacedSpan {
                     span,
@@ -506,6 +535,16 @@ impl<S: BatchState, C: Checkpoints<S>> SeqPool<S, C> {
 }
 
 pub(in crate::model) trait BatchBackend {
+    fn vision_geometry(&self) -> Option<(usize, usize)> {
+        None
+    }
+    fn image_features(
+        &mut self,
+        _image: &PreparedImage,
+        _cancel: &AtomicBool,
+    ) -> Result<Arc<[f32]>> {
+        anyhow::bail!("batch model does not support images")
+    }
     type State: BatchState;
     type Checkpoints: Checkpoints<Self::State>;
     fn pool(&self) -> &SeqPool<Self::State, Self::Checkpoints>;
@@ -521,6 +560,9 @@ impl<M: BatchBackend> BatchModel for M {
     fn info(&self) -> &ModelInfo {
         self.model_info()
     }
+    fn encode_image(&mut self, image: &PreparedImage, cancel: &AtomicBool) -> Result<Arc<[f32]>> {
+        self.image_features(image, cancel)
+    }
     fn capabilities(&self) -> BatchCapabilities {
         let pool = self.pool();
         let config = pool.config.expect("batch model");
@@ -530,7 +572,7 @@ impl<M: BatchBackend> BatchModel for M {
             max_span_rows: self.chunk(),
             page_size: pool.tile,
             kv_pool_tokens: config.kv_pool_tokens,
-            vision: false,
+            vision: self.vision_geometry().is_some(),
         }
     }
     fn kv_free_blocks(&self) -> usize {
@@ -559,7 +601,9 @@ impl<M: BatchBackend> BatchModel for M {
     }
     fn execute_step(&mut self, spans: &[Span<'_>]) -> StepResult<StepOutput<'_>> {
         let vocab = self.model_info().vocab_size;
-        let layout = self.pool().layout(spans, self.chunk(), vocab)?;
+        let layout = self
+            .pool()
+            .layout(spans, self.chunk(), vocab, self.vision_geometry())?;
         self.pool_mut().reserve(&layout)?;
         let sequences: Vec<_> = layout.head_rows().map(|p| p.span.seq).collect();
         let result = self.forward(&layout).and_then(|()| {
@@ -779,7 +823,7 @@ mod tests {
             model.execute_step(&[span(a)]),
             Err(StepError::Rejected(_))
         ));
-        assert!(model.pool.layout(&[span(c)], 4, 2).is_ok());
+        assert!(model.pool.layout(&[span(c)], 4, 2, None).is_ok());
         model.pool.slots[b.slot as usize].fail_reset = true;
         assert!(model.release(b).is_err());
         assert!(matches!(
@@ -789,6 +833,49 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn image_identity_and_offsets_match_admission_across_pages() -> Result<()> {
+        let mut model = TestModel::new();
+        let mut prompt = PreparedInput::text(vec![1; 6]);
+        prompt.positions[2] = [1, 2, 1];
+        prompt.images.push(crate::input::ImageSpan {
+            start: 1,
+            image: Arc::new(PreparedImage {
+                identity: [7; 32],
+                grid: [1, 4, 4],
+                patches: vec![0.; 16 * 1536].into(),
+            }),
+        });
+        let input = model.prepare_admission(&prompt, true);
+        let seq = model.admit(&input)?.unwrap().seq;
+        for (start, len, row_offset, rows, offset) in [(0, 3, 1, 2, 0), (3, 3, 0, 2, 2)] {
+            let embeddings = [EmbeddedSlice {
+                row_offset,
+                rows,
+                image_id: [7; 32],
+                image_token_offset: offset,
+                values: &[1., 2.],
+            }];
+            let spans = [Span {
+                seq,
+                start,
+                tokens: &prompt.tokens[start..start + len],
+                positions: &prompt.positions[start..start + len],
+                embeddings: &embeddings,
+                logits: false,
+            }];
+            let layout = model.pool.layout(&spans, 4, 2, Some((1, 32))).unwrap();
+            model.pool.reserve(&layout).unwrap();
+            model.pool.commit(&layout.spans[0])?;
+        }
+        assert_eq!(
+            model.pool.ledger[0].cache.as_ref().unwrap().hashes,
+            *input.hashes.as_ref().unwrap()
+        );
+        model.release(seq)?;
+        assert_eq!(model.admit(&input)?.unwrap().cached_tokens, 4);
+        Ok(())
+    }
     #[test]
     fn seal_oom_preserves_logits_positions_and_other_publications() -> Result<()> {
         let mut model = TestModel::new();
@@ -841,7 +928,7 @@ mod tests {
             let a = model.admit_one();
             let b = model.admit_one();
             let spans = [span(b), span(a)];
-            let layout = model.pool.layout(&spans, 4, 2).unwrap();
+            let layout = model.pool.layout(&spans, 4, 2, None).unwrap();
             assert_eq!(layout.spans[0].rows, 0..2);
             assert_eq!(layout.spans[1].rows, 2..4);
             model.logits = vec![1., 2., 3., 4.];
@@ -937,7 +1024,7 @@ mod tests {
             embeddings: &[],
             logits: true,
         }];
-        let layout = pool.layout(&spans, 4, 1).unwrap();
+        let layout = pool.layout(&spans, 4, 1, None).unwrap();
         pool.reserve(&layout).unwrap();
         pool.commit(&layout.spans[0])?;
         pool.release(seq)?;
@@ -977,7 +1064,7 @@ mod tests {
             embeddings: &[],
             logits: true,
         }];
-        let layout = pool.layout(&spans, 8, 8).unwrap();
+        let layout = pool.layout(&spans, 8, 8, None).unwrap();
         assert_eq!(layout.head_rows().count(), 1);
         pool.reserve(&layout).unwrap();
         pool.commit(&layout.spans[0])?;
@@ -1047,7 +1134,7 @@ mod tests {
             embeddings: &[],
             logits: true,
         }];
-        let layout = pool.layout(&spans, 4, 8).unwrap();
+        let layout = pool.layout(&spans, 4, 8, None).unwrap();
         pool.reserve(&layout).unwrap();
         pool.commit(&layout.spans[0])?;
         pool.release(seq)?;
@@ -1092,7 +1179,7 @@ mod tests {
         let spans = [span(a), span(b)];
         pool.slots[1].fail_second_layer = true;
         let free = pool.blocks.free_blocks();
-        let layout = pool.layout(&spans, 4, 4).unwrap();
+        let layout = pool.layout(&spans, 4, 4, None).unwrap();
         assert!(matches!(pool.reserve(&layout), Err(StepError::Reservation(seq,_)) if seq==b));
         assert_eq!(pool.blocks.free_blocks(), free);
         assert!(pool.ledger.iter().all(|slot| slot.blocks.len() == 1));
@@ -1102,12 +1189,12 @@ mod tests {
                 .all(|s| s.reservations == [0, 0] && s.position == 0)
         );
         pool.release(b)?;
-        let layout = pool.layout(&spans[..1], 4, 4).unwrap();
+        let layout = pool.layout(&spans[..1], 4, 4, None).unwrap();
         pool.reserve(&layout).unwrap();
         pool.commit(&layout.spans[0])?;
         assert_eq!(pool.slots[0].position, 3);
         assert!(matches!(
-            pool.layout(&spans[1..], 4, 4),
+            pool.layout(&spans[1..], 4, 4, None),
             Err(StepError::Rejected(_))
         ));
         pool.release(a)?;

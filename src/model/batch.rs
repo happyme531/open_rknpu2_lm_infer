@@ -4,10 +4,12 @@ use crate::input::{PreparedInput, RowIdentity};
 use crate::npu::{self, Attention, Backend};
 mod kv_pool;
 pub(super) mod ssm_pool;
+use crate::vision::PreparedImage;
 use anyhow::{Context, Result, ensure};
 pub(crate) use kv_pool::BlockHash;
 use kv_pool::{BlockId, KvBlockManager};
 use serde_json::{Value, json};
+use std::sync::{Arc, atomic::AtomicBool};
 use std::{collections::BTreeMap, ops::Range, time::Instant};
 
 #[derive(Clone, Copy, Debug)]
@@ -70,8 +72,11 @@ pub struct SeqId {
     pub generation: u32,
 }
 
-pub struct EmbeddedRow<'a> {
-    pub row: usize,
+pub struct EmbeddedSlice<'a> {
+    pub row_offset: usize,
+    pub rows: usize,
+    pub image_id: [u8; 32],
+    pub image_token_offset: usize,
     pub values: &'a [f32],
 }
 
@@ -80,7 +85,7 @@ pub struct Span<'a> {
     pub start: usize,
     pub tokens: &'a [u32],
     pub positions: &'a [[usize; 3]],
-    pub embeddings: &'a [EmbeddedRow<'a>],
+    pub embeddings: &'a [EmbeddedSlice<'a>],
     pub logits: bool,
 }
 
@@ -234,6 +239,9 @@ impl std::fmt::Display for AdmitError {
 impl std::error::Error for AdmitError {}
 
 pub trait BatchModel {
+    fn encode_image(&mut self, _image: &PreparedImage, _cancel: &AtomicBool) -> Result<Arc<[f32]>> {
+        anyhow::bail!("batch model does not support images")
+    }
     fn info(&self) -> &ModelInfo;
     fn capabilities(&self) -> BatchCapabilities;
     fn kv_free_blocks(&self) -> usize;
@@ -425,7 +433,7 @@ pub fn load(mut options: ModelOptions, config: BatchConfig) -> Result<Box<dyn Ba
         options.experts.storage != super::experts::Storage::Stream
             || matches!(
                 raw["model_type"].as_str(),
-                Some("qwen3_5_moe" | "qwen3_5_moe_text")
+                Some("qwen3_5_moe" | "qwen3_5_moe_text" | "minicpmv4_7")
             ),
         "expert streaming requires a supported MoE checkpoint"
     );
@@ -443,6 +451,10 @@ pub fn load(mut options: ModelOptions, config: BatchConfig) -> Result<Box<dyn Ba
         Some("qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text") => Ok(Box::new(
             super::qwen35::Qwen35::load_batch(options, config)?,
         )),
+        #[cfg(feature = "model-minicpmv47")]
+        Some("minicpmv4_7") => Ok(Box::new(super::qwen35::Qwen35::load_batch(
+            options, config,
+        )?)),
         _ => anyhow::bail!(
             "batch mode is unavailable for model type {}",
             raw["model_type"]

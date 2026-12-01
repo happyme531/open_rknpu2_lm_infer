@@ -12,6 +12,34 @@ pub(super) struct EmbeddedChunk<'a> {
 }
 
 impl Qwen35 {
+    pub(super) fn encode_prepared_image(
+        &mut self,
+        image: &crate::vision::PreparedImage,
+        cancel: &AtomicBool,
+    ) -> Result<std::sync::Arc<[f32]>> {
+        if self.vision.is_none() {
+            let domain = 14u32
+                .checked_sub(self.backends.len() as u32)
+                .context("no free IOMMU domain for vision")?;
+            self.vision = Some(Encoder::load_cancellable(
+                &self.options,
+                &self.loader.store,
+                domain,
+                Some(cancel),
+            )?);
+        }
+        let feature =
+            self.vision
+                .as_mut()
+                .unwrap()
+                .encode(image, &self.weights.cpu.pool, cancel)?;
+        ensure!(
+            feature.len() == image.tokens() * self.weights.config.hidden_size,
+            "vision/text hidden size mismatch"
+        );
+        Ok(feature)
+    }
+
     pub(super) fn consume_prepared(
         &mut self,
         prepared: PreparedPrefill<'_>,
@@ -59,26 +87,7 @@ impl Qwen35 {
                     });
                 }
                 ensure!(!cancel.load(Ordering::Relaxed), "generation cancelled");
-                if self.vision.is_none() {
-                    let domain = 14u32
-                        .checked_sub(self.backends.len() as u32)
-                        .context("no free IOMMU domain for vision")?;
-                    self.vision = Some(Encoder::load_cancellable(
-                        &self.options,
-                        &self.loader.store,
-                        domain,
-                        Some(cancel),
-                    )?);
-                }
-                let feature = self.vision.as_mut().unwrap().encode(
-                    &span.image,
-                    &self.weights.cpu.pool,
-                    cancel,
-                )?;
-                ensure!(
-                    feature.len() == span.image.tokens() * self.weights.config.hidden_size,
-                    "vision/text hidden size mismatch"
-                );
+                let feature = self.encode_prepared_image(&span.image, cancel)?;
                 features.push((span.start, feature));
             }
             let mut rows = 0;

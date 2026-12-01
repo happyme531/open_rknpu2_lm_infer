@@ -52,6 +52,18 @@ impl BatchState for SeqState {
 }
 
 impl BatchBackend for Qwen35 {
+    fn vision_geometry(&self) -> Option<(usize, usize)> {
+        let c = &self.weights.config;
+        self.supports_vision
+            .then_some((c.hidden_size, c.max_position_embeddings))
+    }
+    fn image_features(
+        &mut self,
+        image: &crate::vision::PreparedImage,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::sync::Arc<[f32]>> {
+        self.encode_prepared_image(image, cancel)
+    }
     type State = SeqState;
     type Checkpoints = SsmCheckpointPool<SeqState>;
 
@@ -118,6 +130,12 @@ impl Qwen35 {
             let tokens = layout.spans.iter().flat_map(|placed| placed.span.tokens);
             for (&token, row) in tokens.zip(work.hidden[..layout.rows * h].chunks_exact_mut(h)) {
                 weights.embedding.row(token as usize, row);
+            }
+            for placed in &layout.spans {
+                for slice in placed.span.embeddings {
+                    let start = (placed.rows.start + slice.row_offset) * h;
+                    work.hidden[start..start + slice.values.len()].copy_from_slice(slice.values);
+                }
             }
         });
         for (index, layer) in weights.layers.iter_mut().enumerate() {

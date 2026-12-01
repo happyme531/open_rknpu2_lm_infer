@@ -48,13 +48,9 @@ impl SeqState {
 
     pub(super) fn advance(&mut self, rope: &[[usize; 3]]) {
         self.position += rope.len();
-        self.next_rope_position = rope
-            .iter()
-            .flatten()
-            .copied()
-            .max()
-            .unwrap_or(self.next_rope_position)
-            + 1;
+        self.next_rope_position = self
+            .next_rope_position
+            .max(rope.iter().flatten().copied().max().map_or(0, |p| p + 1));
     }
 }
 
@@ -87,6 +83,7 @@ pub struct Qwen35 {
     pub(super) head_ms: f64,
     pub(super) phases: Timings,
     pub(super) mtp_available: bool,
+    pub(super) supports_vision: bool,
     pub(super) vision: Option<super::vision::Encoder>,
     pub(super) round: Option<super::transaction::Round>,
     pub(super) mtp: Option<super::mtp::Predictor>,
@@ -153,7 +150,6 @@ impl Qwen35 {
         Ok(model)
     }
 
-    #[cfg(feature = "model-qwen35")]
     pub(in crate::model) fn load_batch(
         options: ModelOptions,
         config: crate::model::batch::BatchConfig,

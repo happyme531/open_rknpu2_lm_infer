@@ -186,10 +186,23 @@ impl<T> Drop for Handle<T> {
         unsafe { (self.free)(self.raw) };
     }
 }
+#[derive(Debug)]
+pub(crate) struct DeviceFailure(String);
+impl std::fmt::Display for DeviceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for DeviceFailure {}
+
 fn check(rc: i32, name: &str) -> Result<()> {
     if rc != 0 {
         let detail = unsafe { CStr::from_ptr(rk_npu_strerror(rc)) }.to_string_lossy();
-        bail!("{name}: {detail} ({rc})");
+        let message = format!("{name}: {detail} ({rc})");
+        if matches!(rc, RK_NPU_ERR_OPEN | RK_NPU_ERR_IOCTL | RK_NPU_ERR_SUBMIT) {
+            return Err(DeviceFailure(message).into());
+        }
+        bail!(message);
     }
     Ok(())
 }

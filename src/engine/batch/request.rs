@@ -4,7 +4,7 @@ use crate::{
     input::PreparedInput,
     model::{
         ModelInfo,
-        batch::{AdmissionInput, AdmittedSlot, BatchModel, SeqId, Span},
+        batch::{AdmissionInput, AdmittedSlot, BatchModel, EmbeddedSlice, SeqId, Span},
     },
     sampling::{Sampler, SamplingParams},
     text::TextCodec,
@@ -86,6 +86,8 @@ impl NewRequest {
             prompt_len: self.input.tokens.len(),
             waiting_count: self._waiting.0.clone(),
             cache_enabled,
+            encoded_images: vec![None; self.input.images.len()],
+            vision_ms: 0.,
             input: self.input,
             queued: self.queued,
             admitted: Instant::now(),
@@ -199,6 +201,8 @@ impl<'a> Waiting<'a> {
 }
 
 pub(super) struct Request<'a> {
+    pub encoded_images: Vec<Option<Arc<[f32]>>>,
+    pub vision_ms: f64,
     pub id: u64,
     seq: Option<SeqId>,
     prompt_len: usize,
@@ -253,14 +257,50 @@ impl<'a> Request<'a> {
         self.position == self.input.tokens.len() && self.output.reason().is_some()
     }
 
-    pub fn span(&self, rows: usize) -> Span<'_> {
+    pub fn needs_vision(&self) -> Option<usize> {
+        self.input
+            .images
+            .iter()
+            .enumerate()
+            .find(|(i, s)| s.end() > self.position && self.encoded_images[*i].is_none())
+            .map(|(i, _)| i)
+    }
+
+    pub fn embeddings(&self, rows: usize) -> Vec<EmbeddedSlice<'_>> {
+        self.input
+            .images
+            .iter()
+            .enumerate()
+            .filter_map(|(i, span)| {
+                let first = self.position.max(span.start);
+                let last = (self.position + rows).min(span.end());
+                if first >= last {
+                    return None;
+                }
+                let values = self.encoded_images[i]
+                    .as_ref()
+                    .expect("planned image is encoded");
+                let h = values.len() / span.image.tokens();
+                let offset = first - span.start;
+                Some(EmbeddedSlice {
+                    row_offset: first - self.position,
+                    rows: last - first,
+                    image_id: span.image.identity,
+                    image_token_offset: offset,
+                    values: &values[offset * h..(offset + last - first) * h],
+                })
+            })
+            .collect()
+    }
+
+    pub fn span<'r>(&'r self, rows: usize, embeddings: &'r [EmbeddedSlice<'r>]) -> Span<'r> {
         let end = self.position + rows;
         Span {
             seq: self.seq(),
             start: self.position,
             tokens: &self.input.tokens[self.position..end],
             positions: &self.input.positions[self.position..end],
-            embeddings: &[],
+            embeddings,
             logits: end == self.input.tokens.len() && self.output.reason().is_none(),
         }
     }
@@ -298,8 +338,8 @@ impl<'a> Request<'a> {
         }
         if self.output.reason().is_none() {
             self.input.tokens.push(token);
-            self.input.positions.push([self.position; 3]);
-            self.input.next_position = self.position + 1;
+            self.input.positions.push([self.input.next_position; 3]);
+            self.input.next_position += 1;
         }
         Ok(())
     }
@@ -327,6 +367,7 @@ impl<'a> Request<'a> {
             timings: json!({
                 "queue_ms": (self.admitted - self.queued).as_secs_f64() * 1000.,
                 "prefill_ms": self.prefill_ms,
+                "vision_ms": self.vision_ms,
                 "ttft_ms": self.ttft_ms,
                 "decode_ms": self.first_decode.map(|first| (now - first).as_secs_f64() * 1000.),
                 "decode_model_ms": self.decode_ms,

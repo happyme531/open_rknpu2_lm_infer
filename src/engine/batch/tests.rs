@@ -532,7 +532,19 @@ async fn repeatedly_preempted_request_keeps_history_and_original_usage() -> Resu
     let info = Model::new(Arc::default(), false).info;
     let mut streams = vec![];
     for interruptions in [2, 0] {
-        let mut waiting = Waiting::new(rx.try_recv()?, sender.wake.clone());
+        let mut queued = rx.try_recv()?;
+        queued.job.input.next_position = 1;
+        queued.job.input.positions = vec![[0; 3]; 2];
+        queued.job.input.images.push(crate::input::ImageSpan {
+            start: 0,
+            image: Arc::new(crate::vision::PreparedImage {
+                identity: [1; 32],
+                grid: [1, 2, 2],
+                patches: vec![0.; 4 * 1536].into(),
+            }),
+        });
+        let mut waiting = Waiting::new(queued, sender.wake.clone());
+        let mut encodes = 0;
         for generation in 0..=interruptions {
             let slot = AdmittedSlot {
                 seq: SeqId {
@@ -545,12 +557,26 @@ async fn repeatedly_preempted_request_keeps_history_and_original_usage() -> Resu
             let mut req = waiting
                 .admit(slot, false, &codec, &info)
                 .map_err(|_| anyhow!("admission failed"))?;
+            if let Some(index) = req.needs_vision() {
+                req.encoded_images[index] = Some(vec![1.0].into());
+                encodes += 1;
+            }
+            assert_eq!(encodes, 1);
+            assert!(req.encoded_images[0].is_some());
+            assert_eq!(req.input.next_position, req.input.tokens.len() - 1);
             loop {
-                let span = req.span(1);
+                let embeddings = req.embeddings(1);
+                let span = req.span(1, &embeddings);
                 let logits = span.logits;
                 req.advance(1, 0., Instant::now());
                 if logits {
                     req.sample(&[-99., 1., 0.85, 0.75, -99.], &[], Instant::now())?;
+                    if !req.is_complete() {
+                        assert_eq!(
+                            req.input.positions.last(),
+                            Some(&[req.input.tokens.len() - 2; 3])
+                        );
+                    }
                     if generation < interruptions {
                         break;
                     }

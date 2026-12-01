@@ -39,6 +39,7 @@ struct Metrics {
     prefill_ms: f64,
     decode_ms: f64,
     mixed_ms: f64,
+    vision_ms: f64,
     last: Value,
     refills: u64,
     refill_ms: f64,
@@ -71,6 +72,7 @@ pub(super) struct Scheduler<'a> {
     waiting: VecDeque<Waiting<'a>>,
     terminal: Vec<Outbox>,
     prefill_cursor: usize,
+    vision_cursor: usize,
     metrics: Metrics,
     stats: Arc<RwLock<EngineStats>>,
     last_model_stats: Instant,
@@ -97,6 +99,7 @@ impl<'a> Scheduler<'a> {
             waiting: VecDeque::new(),
             terminal: Vec::new(),
             prefill_cursor: 0,
+            vision_cursor: 0,
             metrics: Metrics::default(),
             stats,
             last_model_stats: Instant::now(),
@@ -141,7 +144,7 @@ impl<'a> Scheduler<'a> {
             "admit_deferred_kv": self.metrics.admit_deferred_kv, "preemptions": self.metrics.preemptions, "recomputed_rows": self.metrics.recomputed_rows,
             "steps": self.metrics.steps, "prefill_rows": serving.tokens.prefill, "cached_rows": serving.tokens.cached, "decode_rows": serving.tokens.decode,
             "prefill_step_ms": self.metrics.prefill_ms, "decode_step_ms": self.metrics.decode_ms,
-            "mixed_step_ms": self.metrics.mixed_ms, "vision_ms": 0.0, "last_step": self.metrics.last,
+            "mixed_step_ms": self.metrics.mixed_ms, "vision_ms": self.metrics.vision_ms, "last_step": self.metrics.last,
             "slot_refills": self.metrics.refills, "slot_refill_ms": self.metrics.refill_ms,
             "slot_refill_max_ms": self.metrics.refill_max_ms,
         });
@@ -292,6 +295,7 @@ impl<'a> Scheduler<'a> {
                 let slot = (cursor + offset) % self.active.len();
                 if let Some(r) = &self.active[slot]
                     && !r.outbox.blocked()
+                    && r.needs_vision().is_none()
                     && r.is_prefill()
                 {
                     runnable_prefill = true;
@@ -372,7 +376,9 @@ impl<'a> Scheduler<'a> {
                     admission_budget -= preview.required_blocks;
                     *available -= preview.immediate_blocks;
                     self.metrics.tokens.cached += hits as u64;
-                    self.plan_slot(slot, remaining, available, plan);
+                    if self.active[slot].as_ref().unwrap().needs_vision().is_none() {
+                        self.plan_slot(slot, remaining, available, plan);
+                    }
                     if let Some(start) = self.refill_started[slot].take() {
                         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
                         self.metrics.refills += 1;
@@ -389,11 +395,58 @@ impl<'a> Scheduler<'a> {
         Ok(())
     }
 
+    fn encode_one_image(&mut self) -> Result<bool> {
+        for offset in 0..self.active.len() {
+            let slot = (self.vision_cursor + offset) % self.active.len();
+            let Some(r) = &mut self.active[slot] else {
+                continue;
+            };
+            let Some(i) = r.needs_vision() else { continue };
+            if r.outbox.cancelled() {
+                continue;
+            }
+            let start = Instant::now();
+            let result = self
+                .model
+                .encode_image(&r.input.images[i].image, r.outbox.cancel_flag());
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            self.metrics.vision_ms += ms;
+            r.vision_ms += ms;
+            match result {
+                Ok(features) => r.encoded_images[i] = Some(features),
+                Err(error) if error.is::<crate::npu::DeviceFailure>() => return Err(error),
+                Err(error) => self.retire(
+                    slot,
+                    Some(format!("image encoding failed: {error:#}")),
+                    Instant::now(),
+                )?,
+            }
+            self.vision_cursor = (slot + 1) % self.active.len();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn execute(&mut self, plan: &[Planned]) -> Result<()> {
         let start = Instant::now();
+        let slices: Vec<_> = plan
+            .iter()
+            .map(|work| {
+                self.active[work.slot]
+                    .as_ref()
+                    .unwrap()
+                    .embeddings(work.rows)
+            })
+            .collect();
         let spans: Vec<_> = plan
             .iter()
-            .map(|work| self.active[work.slot].as_ref().unwrap().span(work.rows))
+            .zip(&slices)
+            .map(|(work, embeddings)| {
+                self.active[work.slot]
+                    .as_ref()
+                    .unwrap()
+                    .span(work.rows, embeddings)
+            })
             .collect();
         let result = self.model.execute_step(&spans);
         let now = Instant::now();
@@ -520,13 +573,20 @@ impl<'a> Scheduler<'a> {
                     || preemptions != self.metrics.preemptions
                     || plan.is_empty() && self.active.iter().all(Option::is_none),
             );
-            if !plan.is_empty() {
-                if let Err(error) = self.execute(&plan) {
-                    self.poison(error, &mut rx, &wake);
-                }
+            if !plan.is_empty()
+                && let Err(error) = self.execute(&plan)
+            {
+                self.poison(error, &mut rx, &wake);
                 continue;
             }
-            if preemptions != self.metrics.preemptions {
+            let encoded = match self.encode_one_image() {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    self.poison(error, &mut rx, &wake);
+                    continue;
+                }
+            };
+            if encoded || !plan.is_empty() || preemptions != self.metrics.preemptions {
                 continue;
             }
             let deadline = self

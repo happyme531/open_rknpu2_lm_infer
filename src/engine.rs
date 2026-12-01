@@ -59,6 +59,7 @@ impl JobSender {
 }
 
 struct EngineInner {
+    supports_vision: bool,
     sender: Option<JobSender>,
     info: ModelInfo,
     sampling_defaults: SamplingParams,
@@ -209,6 +210,7 @@ impl Engine {
             .context("inference worker stopped during loading")??;
         Ok(Self {
             inner: Arc::new(EngineInner {
+                supports_vision: true,
                 sender: Some(JobSender::Single { sender, tokens }),
                 info,
                 sampling_defaults,
@@ -342,10 +344,10 @@ impl Engine {
             .inner
             .codec
             .prepare(&request.prompt, self.inner.user_boundaries)?;
-        if matches!(sender, JobSender::Batch(_)) {
+        if !self.inner.supports_vision {
             ensure!(
                 input.images.is_empty(),
-                "parallel inference currently supports text inputs"
+                "this model does not support images"
             );
         }
         validate_request_tokens(&input.tokens, request.max_tokens, self.info())?;

@@ -122,7 +122,7 @@ impl Engine {
                         return;
                     }
                 };
-                let info = model.info().clone();
+                let info = (model.info().clone(), model.capabilities().vision);
                 let scheduler =
                     scheduler::Scheduler::new(model, &worker_codec, worker_stats, cache_prompt);
                 let mut reporter = crate::progress::Reporter::new(worker_progress, "none");
@@ -134,11 +134,12 @@ impl Engine {
                     reporter.phase(Phase::Error);
                 }
             })?;
-        let info = ready_rx
+        let (info, supports_vision) = ready_rx
             .recv()
             .context("batch worker stopped during loading")??;
         Ok(Self {
             inner: Arc::new(EngineInner {
+                supports_vision,
                 sender: Some(JobSender::Batch(Sender {
                     tx,
                     kv_pool_tokens: config.kv_pool_tokens,

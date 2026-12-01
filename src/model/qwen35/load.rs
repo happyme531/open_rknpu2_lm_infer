@@ -495,6 +495,8 @@ pub(super) fn load(options: ModelOptions, batch_config: Option<BatchConfig>) -> 
         head_ms: 0.0,
         phases,
         mtp_available,
+        supports_vision: raw["vision_config"].is_object()
+            && matches!(raw["model_type"].as_str(), Some("qwen3_5" | "qwen3_5_moe")),
         vision: None,
         round: None,
         mtp: None,
