@@ -66,65 +66,68 @@ fn fp16_linear_and_noncausal_attention_match_cpu() -> Result<()> {
     }
     let rows = 129;
     let heads = 2;
-    let d = 64;
-    let width = heads * d;
-    let q: Vec<_> = (0..rows * width)
-        .map(|i| round(((i * 19 % 101) as f32 - 50.0) * 0.01))
-        .collect();
-    let k: Vec<_> = (0..q.len())
-        .map(|i| round(((i * 11 % 83) as f32 - 41.0) * 0.01))
-        .collect();
-    let v: Vec<_> = (0..q.len())
-        .map(|i| round(((i * 7 % 73) as f32 - 36.0) * 0.01))
-        .collect();
-    let mut attention = device.full_attention(heads, d, rows)?;
-    let mut output = vec![0.0; q.len()];
-    attention.run_full(&q, &k, &v, &mut output, rows)?;
-    let mut max = 0f64;
-    for h in 0..heads {
-        for r in 0..rows {
-            let scores: Vec<_> = (0..rows)
-                .map(|s| {
-                    (0..d)
-                        .map(|i| q[r * width + h * d + i] as f64 * k[s * width + h * d + i] as f64)
+    for d in [64, 72] {
+        let width = heads * d;
+        let q: Vec<_> = (0..rows * width)
+            .map(|i| round(((i * 19 % 101) as f32 - 50.0) * 0.01))
+            .collect();
+        let k: Vec<_> = (0..q.len())
+            .map(|i| round(((i * 11 % 83) as f32 - 41.0) * 0.01))
+            .collect();
+        let v: Vec<_> = (0..q.len())
+            .map(|i| round(((i * 7 % 73) as f32 - 36.0) * 0.01))
+            .collect();
+        let mut attention = device.full_attention(heads, d, rows)?;
+        let mut output = vec![0.0; q.len()];
+        attention.run_full(&q, &k, &v, &mut output, rows)?;
+        let mut max = 0f64;
+        for h in 0..heads {
+            for r in 0..rows {
+                let scores: Vec<_> = (0..rows)
+                    .map(|s| {
+                        (0..d)
+                            .map(|i| {
+                                q[r * width + h * d + i] as f64 * k[s * width + h * d + i] as f64
+                            })
+                            .sum::<f64>()
+                            / (d as f64).sqrt()
+                    })
+                    .collect();
+                let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let probabilities: Vec<_> = scores.iter().map(|x| (x - peak).exp()).collect();
+                let sum: f64 = probabilities.iter().sum();
+                for i in 0..d {
+                    let expected = probabilities
+                        .iter()
+                        .enumerate()
+                        .map(|(s, p)| p * v[s * width + h * d + i] as f64)
                         .sum::<f64>()
-                        / (d as f64).sqrt()
-                })
-                .collect();
-            let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let probabilities: Vec<_> = scores.iter().map(|x| (x - peak).exp()).collect();
-            let sum: f64 = probabilities.iter().sum();
-            for i in 0..d {
-                let expected = probabilities
-                    .iter()
-                    .enumerate()
-                    .map(|(s, p)| p * v[s * width + h * d + i] as f64)
-                    .sum::<f64>()
-                    / sum;
-                max = max.max((output[r * width + h * d + i] as f64 - expected).abs());
+                        / sum;
+                    max = max.max((output[r * width + h * d + i] as f64 - expected).abs());
+                }
             }
         }
+        eprintln!("noncausal Attention d={d}: max_abs={max}");
+        assert!(max < 0.01);
+        let previous = output.clone();
+        attention.run_full(&q, &k, &v, &mut output, rows)?;
+        assert_eq!(previous, output);
+        let half_values = |values: &[f32]| {
+            values
+                .iter()
+                .map(|&x| f16::from_f32(x).to_bits())
+                .collect::<Vec<_>>()
+        };
+        let mut half_output = vec![0; output.len()];
+        attention.run_full_half(
+            &half_values(&q),
+            &half_values(&k),
+            &half_values(&v),
+            &mut half_output,
+            rows,
+        )?;
+        assert_eq!(half_output, half_values(&output));
     }
-    eprintln!("noncausal Attention: max_abs={max}");
-    assert!(max < 0.01);
-    let previous = output.clone();
-    attention.run_full(&q, &k, &v, &mut output, rows)?;
-    assert_eq!(previous, output);
-    let half_values = |values: &[f32]| {
-        values
-            .iter()
-            .map(|&x| f16::from_f32(x).to_bits())
-            .collect::<Vec<_>>()
-    };
-    let mut half_output = vec![0; output.len()];
-    attention.run_full_half(
-        &half_values(&q),
-        &half_values(&k),
-        &half_values(&v),
-        &mut half_output,
-        rows,
-    )?;
-    assert_eq!(half_output, half_values(&output));
     Ok(())
 }
 

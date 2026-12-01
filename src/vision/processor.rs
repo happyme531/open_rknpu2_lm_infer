@@ -10,7 +10,9 @@ use super::{ImageProcessor, MAX_IMAGE_BYTES, PreparedImage};
 impl ImageProcessor {
     pub fn load(path: &Path) -> Result<Option<Self>> {
         let root: Value = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
-        if root["model_type"] != "qwen3_5" || root["vision_config"].is_null() {
+        if !matches!(root["model_type"].as_str(), Some("qwen3_5" | "qwen3_5_moe"))
+            || root["vision_config"].is_null()
+        {
             return Ok(None);
         }
         let p: Value =

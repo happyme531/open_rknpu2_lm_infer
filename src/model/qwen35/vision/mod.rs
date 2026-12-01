@@ -87,6 +87,12 @@ mod tests {
         let large = tuning_shapes(dir.path(), &[4096])?;
         assert_eq!(large[0].rows, 4096);
         assert_eq!(large[5].rows, 1024);
+        config["model_type"] = "qwen3_5_moe".into();
+        config["vision_config"]["hidden_size"] = 1152.into();
+        config["vision_config"]["num_heads"] = 16.into();
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config)?)?;
+        let moe = tuning_shapes(dir.path(), &[1024])?;
+        assert_eq!((moe[1].k, moe[1].n), (1152, 3456));
         Ok(())
     }
 }

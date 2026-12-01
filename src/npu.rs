@@ -772,12 +772,16 @@ impl Backend {
             rows > 0 && rows <= (i32::MAX as usize / 32) * 32,
             "image Attention rows exceed the native integer range: {rows}"
         );
+        ensure!(
+            dimension > 0 && dimension <= (i32::MAX as usize / 32) * 32,
+            "invalid image attention head dimension {dimension}"
+        );
         let b = self.0.lock().unwrap();
         let mut config = attention_config(
             &b.options,
             heads,
             heads,
-            dimension,
+            dimension.div_ceil(32) * 32,
             (dimension as f32).sqrt().recip(),
         );
         config.mask_mode = RK_NPU_ATTENTION_F16_NO_MASK;
@@ -790,6 +794,7 @@ impl Backend {
             "allocate image K/V buffers",
         )?;
         Ok(FullAttention {
+            logical_dim: dimension,
             kv: Handle::new(raw, rk_npu_attention_f16_cache_free, "image K/V buffers")?,
             work,
             owner: self.clone(),

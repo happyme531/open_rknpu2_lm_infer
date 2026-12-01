@@ -46,7 +46,7 @@ pub(super) fn config(path: &std::path::Path) -> Result<Config> {
     let root: Value = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
     let v = &root["vision_config"];
     ensure!(
-        root["model_type"] == "qwen3_5"
+        matches!(root["model_type"].as_str(), Some("qwen3_5" | "qwen3_5_moe"))
             && v["patch_size"] == 16
             && v["spatial_merge_size"] == 2
             && v["temporal_patch_size"] == 2
@@ -69,7 +69,7 @@ pub(super) fn config(path: &std::path::Path) -> Result<Config> {
     ensure!(
         config.side * config.side == positions
             && config.hidden.is_multiple_of(config.heads)
-            && (config.hidden / config.heads).is_multiple_of(32),
+            && (config.hidden / config.heads).is_multiple_of(4),
         "unsupported vision position/head geometry"
     );
     Ok(config)

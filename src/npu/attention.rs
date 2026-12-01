@@ -31,6 +31,7 @@ pub(crate) struct AttentionPage {
 
 /// Noncausal Attention with sequence-local scratch, freed on drop.
 pub struct FullAttention {
+    pub(super) logical_dim: usize,
     pub(super) kv: Handle<rk_npu_attention_f16_cache>,
     pub(super) work: AttentionWork,
     pub(super) owner: Backend,
@@ -76,6 +77,7 @@ impl FullAttention {
     ) -> Result<()> {
         let b = self.owner.0.lock().unwrap();
         let w = &mut self.work;
+        let logical = self.logical_dim;
         let (heads, d) = (w.config.query_heads as usize, w.config.head_dim as usize);
         ensure!(
             rows > 0 && rows <= w.config.max_capacity as usize,
@@ -85,18 +87,20 @@ impl FullAttention {
         ensure!(
             [q.len(), k.len(), v.len(), output.len()]
                 .iter()
-                .all(|n| *n == rows * heads * d),
+                .all(|n| *n == rows * heads * logical),
             "full FP16 attention tensor shape mismatch"
         );
         let context = b.context.raw;
+        // Staging buffers are zero-initialized. Every head uses a fixed padded
+        // stride, so its tail stays zero across tiles and subsequent crops.
         w.k.resize(rows * heads * d, 0);
         w.v.resize(rows * heads * d, 0);
         for h in 0..heads {
             for r in 0..rows {
-                let s = (r * heads + h) * d;
+                let s = (r * heads + h) * logical;
                 let t = (h * rows + r) * d;
-                w.k[t..t + d].copy_from_slice(&k[s..s + d]);
-                w.v[t..t + d].copy_from_slice(&v[s..s + d]);
+                w.k[t..t + logical].copy_from_slice(&k[s..s + logical]);
+                w.v[t..t + logical].copy_from_slice(&v[s..s + logical]);
             }
         }
         check(
@@ -117,9 +121,9 @@ impl FullAttention {
             let m = step.min(rows - offset);
             for h in 0..heads {
                 for r in 0..m {
-                    let s = ((offset + r) * heads + h) * d;
+                    let s = ((offset + r) * heads + h) * logical;
                     let t = (h * m + r) * d;
-                    w.q[t..t + d].copy_from_slice(&q[s..s + d]);
+                    w.q[t..t + logical].copy_from_slice(&q[s..s + logical]);
                 }
             }
             check(
@@ -140,9 +144,9 @@ impl FullAttention {
             )?;
             for h in 0..heads {
                 for r in 0..m {
-                    let t = ((offset + r) * heads + h) * d;
+                    let t = ((offset + r) * heads + h) * logical;
                     let s = (h * m + r) * d;
-                    output[t..t + d].copy_from_slice(&w.output_half[s..s + d]);
+                    output[t..t + logical].copy_from_slice(&w.output_half[s..s + logical]);
                 }
             }
         }
@@ -160,6 +164,7 @@ impl FullAttention {
     ) -> Result<()> {
         let b = self.owner.0.lock().unwrap();
         let w = &mut self.work;
+        let logical = self.logical_dim;
         let (heads, d) = (w.config.query_heads as usize, w.config.head_dim as usize);
         ensure!(
             rows > 0 && rows <= w.config.max_capacity as usize,
@@ -169,7 +174,7 @@ impl FullAttention {
         ensure!(
             [q.len(), k.len(), v.len(), output.len()]
                 .iter()
-                .all(|n| *n == rows * heads * d),
+                .all(|n| *n == rows * heads * logical),
             "full attention tensor shape mismatch"
         );
         let context = b.context.raw;
@@ -177,10 +182,10 @@ impl FullAttention {
         w.v.resize(rows * heads * d, 0);
         for h in 0..heads {
             for r in 0..rows {
-                let s = (r * heads + h) * d;
+                let s = (r * heads + h) * logical;
                 let t = (h * rows + r) * d;
-                pack_half(&k[s..s + d], &mut w.k[t..t + d]);
-                pack_half(&v[s..s + d], &mut w.v[t..t + d]);
+                pack_half(&k[s..s + logical], &mut w.k[t..t + logical]);
+                pack_half(&v[s..s + logical], &mut w.v[t..t + logical]);
             }
         }
         check(
@@ -200,9 +205,9 @@ impl FullAttention {
             let m = step.min(rows - offset);
             for h in 0..heads {
                 for r in 0..m {
-                    let s = ((offset + r) * heads + h) * d;
+                    let s = ((offset + r) * heads + h) * logical;
                     let t = (h * m + r) * d;
-                    pack_half(&q[s..s + d], &mut w.q[t..t + d]);
+                    pack_half(&q[s..s + logical], &mut w.q[t..t + logical]);
                 }
             }
             check(
@@ -223,9 +228,9 @@ impl FullAttention {
             )?;
             for h in 0..heads {
                 for r in 0..m {
-                    let t = ((offset + r) * heads + h) * d;
+                    let t = ((offset + r) * heads + h) * logical;
                     let s = (h * m + r) * d;
-                    output[t..t + d].copy_from_slice(&w.output[s..s + d]);
+                    output[t..t + logical].copy_from_slice(&w.output[s..s + logical]);
                 }
             }
         }
