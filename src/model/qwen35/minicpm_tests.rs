@@ -142,12 +142,7 @@ fn minicpm_gdn_batch_reference_and_expert_export() -> Result<()> {
     if let Ok(directory) = std::env::var("MINICPM_TEST_STORE") {
         let directory = PathBuf::from(directory);
         let _writer_lock = store::lock(&directory)?;
-        let m = model
-            .weights
-            .config
-            .moe
-            .as_ref()
-            .context("expected MoE model")?;
+        let m = model.weights.config.moe().context("expected MoE model")?;
         let layer = model.weights.layers.iter().next().unwrap();
         let first = match &layer.ffn {
             FeedForward::Routed(m) => m,

@@ -313,6 +313,18 @@ impl QuantLoader {
                 ],
             });
         }
+        if config["quantization_config"].is_null() {
+            ensure!(
+                store.tensors.values().all(Tensor::floating),
+                "checkpoint without quantization_config must contain only floating tensors"
+            );
+            return Ok(Self {
+                store,
+                quant: Value::Null,
+                c4: None,
+                metadata_files: vec![directory.join("config.json")],
+            });
+        }
         let mut loader = Self::new(store, config)?;
         loader.metadata_files.push(directory.join("config.json"));
         Ok(loader)
@@ -431,7 +443,11 @@ impl QuantLoader {
             }
         }
         let mut found = None;
-        for value in self.quant["config_groups"].as_object().unwrap().values() {
+        for value in self.quant["config_groups"]
+            .as_object()
+            .context("checkpoint has no quantization groups")?
+            .values()
+        {
             for target in value["targets"]
                 .as_array()
                 .context("missing quantization targets")?
@@ -606,6 +622,25 @@ pub fn concatenate(mut matrices: Vec<QuantMatrix>) -> Result<QuantMatrix> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_without_quantization_requires_floating_tensors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = serde_json::json!({"model_type": "unknown"});
+        let path = dir.path().join("model.safetensors");
+        for (dtype, expected) in [("F32", true), ("I32", false)] {
+            let mut header = serde_json::to_vec(&serde_json::json!({
+                "weight": {"dtype":dtype, "shape":[1], "data_offsets":[0,4]}
+            }))?;
+            header.resize(header.len().next_multiple_of(8), b' ');
+            let mut file = (header.len() as u64).to_le_bytes().to_vec();
+            file.extend(header);
+            file.extend([0; 4]);
+            std::fs::write(&path, file)?;
+            assert_eq!(QuantLoader::open(dir.path(), &config).is_ok(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn source_stamps_follow_loaded_files_and_invalidate_changed_sources() -> Result<()> {

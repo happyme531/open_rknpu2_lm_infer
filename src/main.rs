@@ -3,6 +3,7 @@
     feature = "model-llama",
     feature = "model-granite",
     feature = "model-qwen35",
+    feature = "model-minicpm5-moe",
     feature = "model-minicpmv47",
     feature = "model-ling3tiny"
 )))]

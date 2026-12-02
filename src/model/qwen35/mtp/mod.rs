@@ -148,8 +148,12 @@ impl Predictor {
             self.work.key[r * kv..(r + 1) * kv].copy_from_slice(&row[..kv]);
             self.work.value[r * kv..(r + 1) * kv].copy_from_slice(&row[kv..]);
         }
-        if let (MixerWeights::Attention { k_norm, .. }, LayerSeqState::Attention(cache)) =
-            (&self.layer.mixer, &self.seq)
+        if let (
+            MixerWeights::Attention {
+                norms: Some((_, k_norm)),
+            },
+            LayerSeqState::Attention(cache),
+        ) = (&self.layer.mixer, &self.seq)
         {
             norm::rms_norm(
                 &self.work.key[..rows * kv],

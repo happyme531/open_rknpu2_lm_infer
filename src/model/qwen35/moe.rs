@@ -21,49 +21,205 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
+mod routing;
+use routing::{Router, Routes};
+
 enum Bank {
     Resident(Moe),
     Paged(Box<Paged>),
+    Projected(Vec<Mlp>),
 }
 
 pub(super) struct Storage<'a> {
     pub options: &'a crate::model::ModelOptions,
     pub store: Option<&'a Arc<Store>>,
     pub paging: Option<&'a Paging>,
+    pub grouped: bool,
 }
 
 pub(super) struct Routed {
-    router: Tensor,
-    shared_gate: Tensor,
+    router: Router,
+    shared_gate: Option<Tensor>,
     experts: Bank,
-    prediction: Option<(Tensor, usize)>,
-    shared_gu: Projection,
-    shared_down: Linear,
+    prediction: Option<(Router, usize)>,
+    shared: Mlp,
     h: usize,
-    f: usize,
-    count: usize,
     top: usize,
     min_weight: f32,
     pruning: pruning::Stats,
     pruning_decode: pruning::Stats,
 }
 
-pub(super) fn routes(logits: &[f32], top: usize) -> Result<(Vec<i32>, Vec<f32>)> {
-    ensure!(top > 0 && top <= logits.len(), "invalid router top-k");
-    debug_assert!(
-        logits.iter().all(|v| v.is_finite()),
-        "nonfinite router logits"
-    );
-    let mut ids: Vec<usize> = (0..logits.len()).collect();
-    ids.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-    ids.truncate(top);
-    let max = logits[ids[0]];
-    let mut weights: Vec<_> = ids.iter().map(|&id| (logits[id] - max).exp()).collect();
-    let sum: f32 = weights.iter().sum();
-    for w in &mut weights {
-        *w /= sum;
+// The current native grouped workspace accepts up to eight routes per token.
+const NATIVE_TOP_K: usize = 8;
+
+struct Mlp {
+    gate_up: Projection,
+    down: Linear,
+    width: usize,
+}
+
+impl Mlp {
+    fn load(
+        backend: &Backend,
+        loader: &Arc<QuantLoader>,
+        cpu: &Cpu,
+        p: &str,
+        h: usize,
+        f: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            gate_up: Projection::load(
+                backend,
+                loader,
+                cpu,
+                vec![(format!("{p}.gate_proj"), f), (format!("{p}.up_proj"), f)],
+                h,
+            )?,
+            down: Linear::load(backend, loader, cpu, &format!("{p}.down_proj"), h, f)?,
+            width: f,
+        })
     }
-    Ok((ids.into_iter().map(|id| id as i32).collect(), weights))
+}
+
+#[derive(Default)]
+pub(super) struct Scratch {
+    routes: Routes,
+    predicted: Routes,
+    original: Vec<f32>,
+    ids: Vec<i32>,
+    weights: Vec<f32>,
+    selected: Vec<f32>,
+    projected: Vec<f32>,
+    gate_up: Vec<f32>,
+    middle: Vec<f32>,
+    scatter: Vec<f32>,
+    assignments: Vec<Vec<(usize, f32)>>,
+}
+
+impl Scratch {
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.routes.allocated_bytes()
+            + self.predicted.allocated_bytes()
+            + [
+                &self.original,
+                &self.weights,
+                &self.selected,
+                &self.projected,
+                &self.gate_up,
+                &self.middle,
+                &self.scatter,
+            ]
+            .iter()
+            .map(|v| v.capacity() * 4)
+            .sum::<usize>()
+            + self.ids.capacity() * 4
+            + self.assignments.capacity() * size_of::<Vec<(usize, f32)>>()
+            + self
+                .assignments
+                .iter()
+                .map(|v| v.capacity() * size_of::<(usize, f32)>())
+                .sum::<usize>()
+    }
+}
+
+impl Bank {
+    fn execute(
+        &mut self,
+        cpu: &Cpu,
+        input: &[f32],
+        output: &mut [f32],
+        rows: usize,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        let (ids, weights) = (&scratch.routes.ids, &scratch.routes.weights);
+        let top = ids.len() / rows;
+        let h = input.len() / rows;
+        match self {
+            Self::Resident(bank) if top <= NATIVE_TOP_K => {
+                bank.run(input, ids, weights, output, rows)
+            }
+            Self::Resident(bank) => {
+                // TODO: Reduce routes in the same order as paging and add a
+                // logits regression using the same packed store in both modes.
+                // Summing each group separately changes rounding that later
+                // dynamic quantization can amplify.
+                output.fill(0.);
+                scratch.projected.resize(output.len(), 0.);
+                scratch.ids.resize(rows * NATIVE_TOP_K, 0);
+                scratch.weights.resize(rows * NATIVE_TOP_K, 0.);
+                for start in (0..top).step_by(NATIVE_TOP_K) {
+                    let width = (top - start).min(NATIVE_TOP_K);
+                    scratch.weights.fill(0.);
+                    for row in 0..rows {
+                        let src = row * top + start;
+                        let dst = row * NATIVE_TOP_K;
+                        scratch.ids[dst..dst + width].copy_from_slice(&ids[src..src + width]);
+                        scratch.weights[dst..dst + width]
+                            .copy_from_slice(&weights[src..src + width]);
+                    }
+                    bank.run(
+                        input,
+                        &scratch.ids,
+                        &scratch.weights,
+                        &mut scratch.projected,
+                        rows,
+                    )?;
+                    cpu.add(output, &scratch.projected);
+                }
+                Ok(())
+            }
+            Self::Projected(experts) => {
+                scratch.assignments.resize_with(experts.len(), Vec::new);
+                for assignments in &mut scratch.assignments {
+                    assignments.clear();
+                }
+                for (at, (&id, &weight)) in ids.iter().zip(weights).enumerate() {
+                    if weight > 0. {
+                        scratch.assignments[id as usize].push((at / top, weight));
+                    }
+                }
+                output.fill(0.);
+                for (mlp, tokens) in experts
+                    .iter()
+                    .zip(&scratch.assignments)
+                    .filter(|(_, t)| !t.is_empty())
+                {
+                    scratch.selected.clear();
+                    for &(row, _) in tokens {
+                        scratch
+                            .selected
+                            .extend_from_slice(&input[row * h..(row + 1) * h]);
+                    }
+                    let n = tokens.len() * mlp.width;
+                    scratch.projected.resize(scratch.selected.len(), 0.);
+                    scratch.gate_up.resize(2 * n, 0.);
+                    scratch.middle.resize(n, 0.);
+                    scratch
+                        .scatter
+                        .resize(tokens.len() * mlp.gate_up.scratch_width(), 0.);
+                    mlp.gate_up.run(
+                        &scratch.selected,
+                        &mut scratch.gate_up,
+                        tokens.len(),
+                        &mut scratch.scatter,
+                    )?;
+                    cpu.swiglu(&scratch.gate_up, &mut scratch.middle, mlp.width);
+                    mlp.down
+                        .run(&scratch.middle, &mut scratch.projected, tokens.len())?;
+                    for (&(row, weight), values) in
+                        tokens.iter().zip(scratch.projected.chunks_exact(h))
+                    {
+                        for (out, &value) in output[row * h..(row + 1) * h].iter_mut().zip(values) {
+                            *out += weight * value;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::Paged(_) => unreachable!("paged banks require a demand request"),
+        }
+    }
 }
 
 impl Routed {
@@ -76,7 +232,7 @@ impl Routed {
     }
     pub(super) fn statistics(&self) -> serde_json::Value {
         let mut stats = match &self.experts {
-            Bank::Resident(_) => serde_json::json!({}),
+            Bank::Resident(_) | Bank::Projected(_) => serde_json::json!({}),
             Bank::Paged(p) => p.stats(),
         };
         stats["pruning"] = serde_json::json!({"minimum_weight":self.min_weight,
@@ -96,88 +252,79 @@ impl Routed {
             options,
             store,
             paging,
+            grouped,
         } = storage;
         pruning::validate(options.experts.min_weight)?;
-        let m = c.moe.as_ref().expect("MoE configuration");
+        let (m, record) = c.routed_layer(index).expect("routed layer configuration");
         let h = c.hidden_size;
+        let f = m.intermediate;
+        let top = m.top_k.min(NATIVE_TOP_K);
+        let name = format!("{p}.mlp.experts");
         let experts = if let Some(paging) = paging {
             Bank::Paged(Box::new(Paged::new(
                 backend,
                 store.unwrap(),
-                index,
+                record,
                 paging,
             )?))
         } else if let Some(store) = store {
-            let mut bank = backend.moe_packed(h, c.intermediate_size, m.experts, m.top_k)?;
+            let mut bank = backend.moe_packed(h, f, m.experts, top)?;
             for expert in 0..m.experts {
-                bank.import(expert, store.read(index, expert)?.as_bytes())?;
+                bank.import(expert, store.read(record, expert)?.as_bytes())?;
             }
             Bank::Resident(bank)
-        } else {
+        } else if grouped {
             let mut gate = Vec::with_capacity(m.experts);
             let mut down = Vec::with_capacity(m.experts);
-            let name = format!("{p}.mlp.experts");
             for expert in 0..m.experts {
-                let (g, d) = cpu
-                    .pool
-                    .install(|| loader.expert(&name, expert, h, c.intermediate_size))?;
+                let (g, d) = cpu.pool.install(|| loader.expert(&name, expert, h, f))?;
                 gate.push(g);
                 down.push(d);
             }
-            let experts = backend.load_moe_full_k(&gate, &down, m.top_k)?;
+            let experts = backend.load_moe_full_k(&gate, &down, top)?;
             drop((gate, down));
             loader.store.release_pages()?;
             Bank::Resident(experts)
+        } else {
+            Bank::Projected(
+                (0..m.experts)
+                    .map(|id| Mlp::load(backend, loader, cpu, &format!("{name}.{id}"), h, f))
+                    .collect::<Result<_>>()?,
+            )
         };
-        let prediction =
-            if paging.is_some() && options.experts.prefetch && index + 1 < c.layers.len() {
-                let router = loader.store.get(&format!(
-                    "{}.layers.{}.mlp.gate.weight",
-                    c.text_prefix,
-                    index + 1
-                ))?;
-                router.require_shape(&[m.experts, h], "LES next-layer router")?;
-                Some((router, index + 1))
-            } else {
-                None
-            };
-        let router = loader.store.get(&format!("{p}.mlp.gate.weight"))?;
-        router.require_shape(&[m.experts, h], "MoE router")?;
-        let shared_gate = loader
-            .store
-            .get(&format!("{p}.mlp.shared_expert_gate.weight"))?;
-        shared_gate.require_shape(&[1, h], "shared expert gate")?;
-        ensure!(
-            router.floating() && shared_gate.floating(),
-            "router and shared gate must be floating"
-        );
-        let f = m.shared_intermediate;
+        let prediction = if paging.is_some()
+            && options.experts.prefetch
+            && let Some((next, next_record)) = c.routed_layer(index + 1)
+        {
+            let name = format!("{}.layers.{}", c.text_prefix, index + 1);
+            Some((Router::load(loader, &name, h, next)?, next_record))
+        } else {
+            None
+        };
+        let shared_gate = if m.shared_gate {
+            let gate = loader
+                .store
+                .get(&format!("{p}.mlp.shared_expert_gate.weight"))?;
+            gate.require_shape(&[1, h], "shared expert gate")?;
+            ensure!(gate.floating(), "shared expert gate must be floating");
+            Some(gate)
+        } else {
+            None
+        };
         Ok(Self {
-            router,
+            router: Router::load(loader, p, h, m)?,
             shared_gate,
             experts,
             prediction,
-            shared_gu: Projection::load(
+            shared: Mlp::load(
                 backend,
                 loader,
                 cpu,
-                vec![
-                    (format!("{p}.mlp.shared_expert.gate_proj"), f),
-                    (format!("{p}.mlp.shared_expert.up_proj"), f),
-                ],
+                &format!("{p}.mlp.{}", m.layout.shared_name()),
                 h,
-            )?,
-            shared_down: Linear::load(
-                backend,
-                loader,
-                cpu,
-                &format!("{p}.mlp.shared_expert.down_proj"),
-                h,
-                f,
+                m.shared_intermediate,
             )?,
             h,
-            f,
-            count: m.experts,
             top: m.top_k,
             min_weight: options.experts.min_weight,
             pruning: pruning::Stats::default(),
@@ -193,8 +340,11 @@ impl Routed {
         paging: Option<&Paging>,
     ) -> Result<()> {
         self.routed(
-            &w.normalized[..e.rows * self.h],
-            &mut w.projected[..e.rows * self.h],
+            (
+                &w.normalized[..e.rows * self.h],
+                &mut w.projected[..e.rows * self.h],
+            ),
+            &mut w.moe,
             e,
             timings,
             paging,
@@ -204,34 +354,28 @@ impl Routed {
 
     pub(super) fn routed(
         &mut self,
-        input: &[f32],
-        output: &mut [f32],
+        (input, output): (&[f32], &mut [f32]),
+        scratch: &mut Scratch,
         e: &Execution<'_>,
         timings: &mut Timings,
         paging: Option<&Paging>,
     ) -> Result<()> {
         let rows = e.rows;
         timings.context(e.position, rows, e.index, e.verify);
-        let mut ids = Vec::with_capacity(rows * self.top);
-        let mut weights = Vec::with_capacity(rows * self.top);
-        let mut logits = vec![0.; rows * self.count];
-        timings.stage(Phase::Cpu, "target router", || -> Result<()> {
-            e.cpu.dense_head_batch(&self.router, input, &mut logits);
-            for row in logits.chunks_exact(self.count) {
-                let (i, r) = routes(row, self.top)?;
-                ids.extend(i);
-                weights.extend(r);
-            }
-            Ok(())
-        })?;
-        let original_weights = (self.min_weight > 0.).then(|| weights.clone());
-        if let Some(original) = &original_weights {
+        timings.stage(Phase::Cpu, "target router", || {
+            self.router.run(e.cpu, input, &mut scratch.routes);
+        });
+        let ids = &scratch.routes.ids;
+        let weights = &mut scratch.routes.weights;
+        if self.min_weight > 0. {
+            scratch.original.clear();
+            scratch.original.extend_from_slice(weights);
             for row in weights.chunks_exact_mut(self.top) {
                 pruning::apply(row, self.min_weight);
             }
-            self.pruning.record(original, &weights, rows);
+            self.pruning.record(&scratch.original, weights, rows);
             if rows <= DECODE_BATCH_MAX_ROWS {
-                self.pruning_decode.record(original, &weights, rows);
+                self.pruning_decode.record(&scratch.original, weights, rows);
             }
         } else {
             self.pruning.record_unpruned(weights.len(), rows);
@@ -243,33 +387,34 @@ impl Routed {
             Ok(match &self.experts {
                 Bank::Paged(bank) => Some(bank.request(
                     paging.context("paged experts require the model paging context")?,
-                    &ids,
-                    &weights,
+                    ids,
+                    weights,
                     e.position,
                     rows,
                 )),
-                Bank::Resident(_) => None,
+                Bank::Resident(_) | Bank::Projected(_) => None,
             })
         })?;
         if rows <= DECODE_BATCH_MAX_ROWS
             && let (Some((router, next)), Some(paging)) = (&self.prediction, paging)
         {
-            let predicted = timings.stage(Phase::Cpu, "target LES router", || -> Result<_> {
-                let mut predicted = Vec::with_capacity(rows * self.top);
-                e.cpu.dense_head_batch(router, input, &mut logits);
-                for row in logits.chunks_exact(self.count) {
-                    let (ids, mut weights) = routes(row, self.top)?;
-                    pruning::apply(&mut weights, self.min_weight);
-                    predicted.extend(
-                        ids.into_iter()
-                            .zip(weights)
-                            .filter_map(|(id, weight)| (weight > 0.).then_some(id)),
-                    );
+            timings.stage(Phase::Cpu, "target LES router", || {
+                router.run(e.cpu, input, &mut scratch.predicted);
+                for row in scratch.predicted.weights.chunks_exact_mut(router.top) {
+                    pruning::apply(row, self.min_weight);
                 }
-                Ok(predicted)
-            })?;
+                scratch.ids.clear();
+                scratch.ids.extend(
+                    scratch
+                        .predicted
+                        .ids
+                        .iter()
+                        .zip(&scratch.predicted.weights)
+                        .filter_map(|(&id, &weight)| (weight > 0.).then_some(id)),
+                );
+            });
             timings.stage(Phase::Cpu, "target LES enqueue", || {
-                paging.predict(*next, &predicted)
+                paging.predict(*next, &scratch.ids)
             });
         }
         if e.trace.enabled() {
@@ -277,7 +422,11 @@ impl Routed {
                 e.position,
                 e.index,
                 "router_weights_original",
-                original_weights.as_deref().unwrap_or(&weights),
+                if self.min_weight > 0. {
+                    &scratch.original
+                } else {
+                    weights
+                },
             )?;
             e.trace.save(
                 e.position,
@@ -286,17 +435,17 @@ impl Routed {
                 &ids.iter().map(|&i| i as f32).collect::<Vec<_>>(),
             )?;
             e.trace
-                .save(e.position, e.index, "router_weights", &weights)?;
+                .save(e.position, e.index, "router_weights", weights)?;
         }
         timings.stage(Phase::Linear, "target routed", || match &mut self.experts {
-            Bank::Resident(bank) => bank.run(input, &ids, &weights, output, rows),
             Bank::Paged(bank) => bank.run(
                 paging.context("paged experts require the model paging context")?,
                 input,
-                (&ids, &weights),
+                (&scratch.routes.ids, &scratch.routes.weights),
                 output,
                 request.expect("paged expert demand"),
             ),
+            bank => bank.execute(e.cpu, input, output, rows, scratch),
         })?;
         Ok(())
     }
@@ -309,33 +458,38 @@ impl Routed {
     ) -> Result<()> {
         let rows = e.rows;
         timings.context(e.position, rows, e.index, e.verify);
+        let f = self.shared.width;
         timings.stage(Phase::Linear, "target shared gateup", || {
-            self.shared_gu.run(
+            self.shared.gate_up.run(
                 &w.normalized[..rows * self.h],
-                &mut w.gate_up[..rows * 2 * self.f],
+                &mut w.gate_up[..rows * 2 * f],
                 rows,
                 &mut w.scatter,
             )
         })?;
         timings.trace("target shared activation", || {
-            e.cpu.swiglu(
-                &w.gate_up[..rows * 2 * self.f],
-                &mut w.middle[..rows * self.f],
-                self.f,
-            );
+            e.cpu
+                .swiglu(&w.gate_up[..rows * 2 * f], &mut w.middle[..rows * f], f);
         });
         timings.stage(Phase::Linear, "target shared down", || {
-            self.shared_down.run(
-                &w.middle[..rows * self.f],
+            self.shared.down.run(
+                &w.middle[..rows * f],
                 &mut w.attended[..rows * self.h],
                 rows,
             )
         })?;
         timings.stage(Phase::Cpu, "target shared gate merge", || {
+            let Some(shared_gate) = &self.shared_gate else {
+                e.cpu.add(
+                    &mut w.projected[..rows * self.h],
+                    &w.attended[..rows * self.h],
+                );
+                return;
+            };
             let mut gate = [0.];
             for row in 0..rows {
                 e.cpu.dense_head(
-                    &self.shared_gate,
+                    shared_gate,
                     &w.normalized[row * self.h..(row + 1) * self.h],
                     &mut gate,
                 );
@@ -346,20 +500,5 @@ impl Routed {
             }
         });
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn routing_is_normalized_over_selected_experts() {
-        let (ids, weights) = routes(&[-100., 1., 3., 2.], 2).unwrap();
-        assert_eq!(ids, [2, 3]);
-        assert!((weights[0] - 1. / (1. + (-1f32).exp())).abs() < 1e-6);
-        assert!((weights.iter().sum::<f32>() - 1.).abs() < 1e-6);
-        assert!(routes(&[], 1).is_err());
-        assert!(routes(&[0.], 0).is_err());
-        assert!(routes(&[0.], 2).is_err());
     }
 }

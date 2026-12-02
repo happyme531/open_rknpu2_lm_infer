@@ -83,8 +83,7 @@ impl OutputHead {
         feature = "model-qwen3",
         feature = "model-llama",
         feature = "model-granite",
-        feature = "model-qwen35",
-        feature = "model-minicpmv47"
+        feature = "backend-qwen35"
     ))]
     pub fn prepare(&self, rows: usize) -> Result<()> {
         if let Some(backend) = self.backend() {

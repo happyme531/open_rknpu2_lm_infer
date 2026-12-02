@@ -110,12 +110,18 @@ impl BatchBackend for Qwen35 {
             self.sequences.reset_stats(),
             &self.backends,
         );
-        stats["vision"] = serde_json::json!({
+        #[cfg(feature = "vision-encoder")]
+        let vision = serde_json::json!({
             "enabled": self.vision_config.is_some(),
             "iommu_live_bytes": self.vision.as_ref().map(|v| v.device().domain_live_bytes()),
             "encoder_calls": self.vision.as_ref().map_or(0, |v| v.calls),
             "cache_hits": self.vision.as_ref().map_or(0, |v| v.hits),
         });
+        #[cfg(not(feature = "vision-encoder"))]
+        let vision = serde_json::json!({
+            "enabled": false, "iommu_live_bytes": null, "encoder_calls": 0, "cache_hits": 0,
+        });
+        stats["vision"] = vision;
         stats["gdn_workspace"] = self.work.recurrent.backend_stats();
         stats["cpu_scratch_bytes"] =
             serde_json::json!(self.work.allocated_bytes() + self.logits.capacity() * 4);
@@ -175,7 +181,7 @@ impl Qwen35 {
                 &work.hidden[row * h..(row + 1) * h],
                 &weights.final_norm,
                 weights.config.epsilon,
-                true,
+                weights.config.zero_centered_norm,
                 &mut work.normalized[out..out + h],
             )?;
         }

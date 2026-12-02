@@ -31,8 +31,12 @@ fn main() -> Result<()> {
         .iter()
         .filter(|v| **v == LayerType::LinearAttention)
         .count();
-    let state = LayerState::new(config.gdn, config.conv_kernel, args.verify_rows)?;
-    let memory = state.memory_usage();
+    let memory = config
+        .gdn
+        .map(|gdn| {
+            LayerState::new(gdn, config.conv_kernel, args.verify_rows).map(|s| s.memory_usage())
+        })
+        .transpose()?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -42,9 +46,9 @@ fn main() -> Result<()> {
             "mtp_layers": config.mtp_layers,
             "verify_rows": args.verify_rows,
             "gdn_state_layout": "value_head,value_channel,key_channel",
-            "gdn_canonical_state_bytes": memory.canonical_state_bytes * linear_layers,
-            "gdn_convolution_history_bytes": memory.convolution_history_bytes * linear_layers,
-            "gdn_update_log_bytes": memory.update_log_bytes * linear_layers,
+            "gdn_canonical_state_bytes": memory.as_ref().map_or(0, |m|m.canonical_state_bytes) * linear_layers,
+            "gdn_convolution_history_bytes": memory.as_ref().map_or(0, |m|m.convolution_history_bytes) * linear_layers,
+            "gdn_update_log_bytes": memory.as_ref().map_or(0, |m|m.update_log_bytes) * linear_layers,
             "tensors": config.text_tensors(args.lm_head),
         }))?
     );

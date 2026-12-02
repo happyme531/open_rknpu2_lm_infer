@@ -64,7 +64,7 @@ jobs:
         run: cargo clippy --all-targets --release --locked -- -D warnings
       - name: Single-family build checks
         run: |
-          for features in model-qwen3 model-llama model-granite model-qwen35 model-minicpmv47 model-ling3tiny model-ling3tiny,model-qwen3; do
+          for features in model-qwen3 model-llama model-granite model-qwen35 model-minicpmv47 model-minicpm5-moe model-ling3tiny model-ling3tiny,model-qwen3; do
             cargo clippy --all-targets --release --locked --no-default-features --features "$features" -- -D warnings
           done
       - name: Tests
@@ -75,7 +75,7 @@ jobs:
           python3 -m unittest discover -s tests/board -p 'test_*.py'
       - name: Single-family tests
         run: |
-          for features in model-qwen3 model-llama model-granite model-qwen35 model-minicpmv47 model-ling3tiny; do
+          for features in model-qwen3 model-llama model-granite model-qwen35 model-minicpmv47 model-minicpm5-moe model-ling3tiny; do
             cargo test --release --locked --no-default-features --features "$features" --lib --tests
           done
       - name: Custom project name

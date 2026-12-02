@@ -45,7 +45,7 @@ impl Qwen35 {
             &self.work.hidden[(rows - 1) * h..rows * h],
             &self.weights.final_norm,
             self.weights.config.epsilon,
-            true,
+            self.weights.config.zero_centered_norm,
             &mut self.work.normalized[..h],
         )?;
         self.weights.trace.save(

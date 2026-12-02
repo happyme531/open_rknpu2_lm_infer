@@ -67,8 +67,7 @@ pub(crate) struct PrefillPlan<'a> {
         feature = "model-qwen3",
         feature = "model-llama",
         feature = "model-granite",
-        feature = "model-qwen35",
-        feature = "model-minicpmv47"
+        feature = "backend-qwen35"
     )),
     allow(dead_code, reason = "Prefill retention is used by Dense and Qwen3.5")
 )]

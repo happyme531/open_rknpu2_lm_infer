@@ -9,13 +9,15 @@ autoexamples = false
 
 [features]
 default = ["all-models"]
-all-models = ["model-qwen3", "model-llama", "model-granite", "model-qwen35", "model-minicpmv47"]
+all-models = ["model-qwen3", "model-llama", "model-granite", "model-qwen35", "model-minicpmv47", "model-minicpm5-moe"]
 model-qwen3 = []
 model-llama = []
 model-granite = []
 vision-encoder = []
-model-qwen35 = ["vision-encoder"]
-model-minicpmv47 = ["vision-encoder"]
+backend-qwen35 = []
+model-qwen35 = ["backend-qwen35", "vision-encoder"]
+model-minicpmv47 = ["backend-qwen35", "vision-encoder"]
+model-minicpm5-moe = ["backend-qwen35"]
 model-ling3tiny = []
 
 [[example]]

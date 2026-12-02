@@ -1,5 +1,5 @@
 //! Logical checkpoint tensor mapping, independent of storage bit width.
-use super::config::{Config, LayerType};
+use super::config::{Config, ExpertLayout, LayerType, Routing};
 use serde::Serialize;
 
 impl Config {
@@ -25,7 +25,12 @@ impl Config {
             add("lm_head.weight".into(), vec![self.vocab_size, h], true);
         }
         for (i, kind) in self.layers.iter().enumerate() {
-            self.layer_tensors(&format!("{}.layers.{i}", self.text_prefix), *kind, &mut add);
+            self.layer_tensors(
+                i,
+                &format!("{}.layers.{i}", self.text_prefix),
+                *kind,
+                &mut add,
+            );
         }
         if self.mtp_layers > 0 {
             for name in ["norm", "pre_fc_norm_hidden", "pre_fc_norm_embedding"] {
@@ -41,6 +46,7 @@ impl Config {
             }
             for i in 0..self.mtp_layers {
                 self.layer_tensors(
+                    i,
                     &format!("mtp.layers.{i}"),
                     LayerType::FullAttention,
                     &mut add,
@@ -52,6 +58,7 @@ impl Config {
 
     fn layer_tensors(
         &self,
+        index: usize,
         prefix: &str,
         kind: LayerType,
         add: &mut impl FnMut(String, Vec<usize>, bool),
@@ -60,37 +67,46 @@ impl Config {
         for name in ["input_layernorm", "post_attention_layernorm"] {
             add(format!("{prefix}.{name}.weight"), vec![h], false);
         }
-        if let Some(m) = &self.moe {
-            add(
-                format!("{prefix}.mlp.gate.weight"),
-                vec![m.experts, h],
-                false,
-            );
-            add(
-                format!("{prefix}.mlp.shared_expert_gate.weight"),
-                vec![1, h],
-                false,
-            );
-            add(
-                format!("{prefix}.mlp.experts.gate_up_proj"),
-                vec![m.experts, 2 * self.intermediate_size, h],
-                true,
-            );
-            add(
-                format!("{prefix}.mlp.experts.down_proj"),
-                vec![m.experts, h, self.intermediate_size],
-                true,
-            );
-            for (name, n, k) in [
-                ("gate_proj", m.shared_intermediate, h),
-                ("up_proj", m.shared_intermediate, h),
-                ("down_proj", h, m.shared_intermediate),
-            ] {
+        if let Some((m, _)) = self.routed_layer(index) {
+            let p = format!("{prefix}.mlp");
+            add(format!("{p}.gate.weight"), vec![m.experts, h], false);
+            if matches!(m.routing, Routing::Sigmoid { .. }) {
                 add(
-                    format!("{prefix}.mlp.shared_expert.{name}.weight"),
-                    vec![n, k],
-                    true,
+                    format!("{p}.gate.e_score_correction_bias"),
+                    vec![m.experts],
+                    false,
                 );
+            }
+            if m.shared_gate {
+                add(format!("{p}.shared_expert_gate.weight"), vec![1, h], false);
+            }
+            let mut mlp = |name: &str, f| {
+                for (proj, n, k) in [("gate_proj", f, h), ("up_proj", f, h), ("down_proj", h, f)] {
+                    add(format!("{name}.{proj}.weight"), vec![n, k], true);
+                }
+            };
+            mlp(
+                &format!("{p}.{}", m.layout.shared_name()),
+                m.shared_intermediate,
+            );
+            match m.layout {
+                ExpertLayout::Individual => {
+                    for i in 0..m.experts {
+                        mlp(&format!("{p}.experts.{i}"), m.intermediate);
+                    }
+                }
+                ExpertLayout::Stacked => {
+                    add(
+                        format!("{p}.experts.gate_up_proj"),
+                        vec![m.experts, 2 * m.intermediate, h],
+                        true,
+                    );
+                    add(
+                        format!("{p}.experts.down_proj"),
+                        vec![m.experts, h, m.intermediate],
+                        true,
+                    );
+                }
             }
         } else {
             for (name, n, k) in [
@@ -115,33 +131,36 @@ impl Config {
                         true,
                     );
                 }
-                for name in ["q_norm", "k_norm"] {
-                    add(
-                        format!("{prefix}.self_attn.{name}.weight"),
-                        vec![self.head_dim],
-                        false,
-                    );
+                if self.qk_norm {
+                    for name in ["q_norm", "k_norm"] {
+                        add(
+                            format!("{prefix}.self_attn.{name}.weight"),
+                            vec![self.head_dim],
+                            false,
+                        );
+                    }
                 }
             }
             LayerType::LinearAttention => {
+                let gdn = self.gdn.unwrap();
                 let p = format!("{prefix}.linear_attn");
                 for (name, n, k) in [
-                    ("in_proj_qkv", self.gdn.conv_width(), h),
-                    ("in_proj_z", self.gdn.value_width(), h),
-                    ("in_proj_a", self.gdn.value_heads, h),
-                    ("in_proj_b", self.gdn.value_heads, h),
-                    ("out_proj", h, self.gdn.value_width()),
+                    ("in_proj_qkv", gdn.conv_width(), h),
+                    ("in_proj_z", gdn.value_width(), h),
+                    ("in_proj_a", gdn.value_heads, h),
+                    ("in_proj_b", gdn.value_heads, h),
+                    ("out_proj", h, gdn.value_width()),
                 ] {
                     add(format!("{p}.{name}.weight"), vec![n, k], true);
                 }
                 add(
                     format!("{p}.conv1d.weight"),
-                    vec![self.gdn.conv_width(), 1, self.conv_kernel],
+                    vec![gdn.conv_width(), 1, self.conv_kernel],
                     false,
                 );
-                add(format!("{p}.norm.weight"), vec![self.gdn.value_dim], false);
+                add(format!("{p}.norm.weight"), vec![gdn.value_dim], false);
                 for name in ["A_log", "dt_bias"] {
-                    add(format!("{p}.{name}"), vec![self.gdn.value_heads], false);
+                    add(format!("{p}.{name}"), vec![gdn.value_heads], false);
                 }
             }
         }

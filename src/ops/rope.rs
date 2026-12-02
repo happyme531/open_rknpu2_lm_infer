@@ -61,6 +61,10 @@ pub struct MRope {
 }
 
 impl MRope {
+    pub fn text(head_dim: usize, theta: f32) -> Result<Self> {
+        Self::new(head_dim, head_dim, theta, [head_dim / 2, 0, 0], false)
+    }
+
     pub fn new(
         head_dim: usize,
         rotary_dim: usize,

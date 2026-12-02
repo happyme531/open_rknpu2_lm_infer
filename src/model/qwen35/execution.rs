@@ -239,7 +239,7 @@ impl Qwen35 {
                 &self.work.hidden[..rows * h],
                 &self.weights.final_norm,
                 self.weights.config.epsilon,
-                true,
+                self.weights.config.zero_centered_norm,
                 &mut self.work.normalized[..rows * h],
             )?;
             mtp.catch_up(

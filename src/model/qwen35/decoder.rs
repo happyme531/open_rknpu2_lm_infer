@@ -41,7 +41,7 @@ pub(super) struct Execution<'a> {
 
 pub(super) enum MixerWeights {
     Recurrent(GdnWeights),
-    Attention { q_norm: Vec<f32>, k_norm: Vec<f32> },
+    Attention { norms: Option<(Vec<f32>, Vec<f32>)> },
 }
 
 pub(super) enum LayerSeqState {
@@ -78,17 +78,19 @@ pub(super) struct Buffers {
     pub(super) middle: Vec<f32>,
     pub(super) scatter: Vec<f32>,
     pub recurrent: Scratch,
+    pub(super) moe: super::moe::Scratch,
 }
 
 impl Buffers {
     pub fn new(c: &Config, rows: usize) -> Self {
         let q = c.num_attention_heads * c.head_dim;
         let kv = c.num_key_value_heads * c.head_dim;
-        let mixed = (2 * q + 2 * kv)
-            .max(c.gdn.conv_width() + c.gdn.value_width() + 2 * c.gdn.value_heads());
+        let mixed = (2 * q + 2 * kv).max(c.gdn.map_or(0, |g| {
+            g.conv_width() + g.value_width() + 2 * g.value_heads()
+        }));
         let f = c
             .intermediate_size
-            .max(c.moe.as_ref().map_or(0, |m| m.shared_intermediate));
+            .max(c.moe().map_or(0, |m| m.shared_intermediate));
         let zero = |width| vec![0.0; rows * width];
         Self {
             hidden: zero(c.hidden_size),
@@ -100,11 +102,15 @@ impl Buffers {
             value: zero(kv),
             gate: zero(q),
             norm_temp: zero(q.max(kv)),
-            attended: zero(q.max(c.gdn.value_width())),
+            attended: zero(
+                q.max(c.hidden_size)
+                    .max(c.gdn.map_or(0, |g| g.value_width())),
+            ),
             gate_up: zero(2 * f),
             middle: zero(f),
             scatter: zero(mixed.max(2 * f)),
             recurrent: Scratch::default(),
+            moe: Default::default(),
         }
     }
     pub fn allocated_bytes(&self) -> usize {
@@ -127,6 +133,7 @@ impl Buffers {
         .map(|v| v.capacity() * 4)
         .sum::<usize>()
             + self.recurrent.allocated_bytes()
+            + self.moe.allocated_bytes()
     }
 }
 
@@ -198,7 +205,7 @@ impl Layer {
                 &w.hidden[..rows * h],
                 &self.input_norm,
                 c.epsilon,
-                true,
+                c.zero_centered_norm,
                 &mut w.normalized[..rows * h],
             )
         })?;
@@ -224,7 +231,7 @@ impl Layer {
                 &w.hidden[..rows * h],
                 &self.post_norm,
                 c.epsilon,
-                true,
+                c.zero_centered_norm,
                 &mut w.normalized[..rows * h],
             )
         })?;
@@ -250,42 +257,48 @@ impl Layer {
         } = *e;
         timings.context(position, rows, index, e.verify);
         let h = c.hidden_size;
-        if let FeedForward::Routed(moe) = &mut self.ffn {
-            moe.forward(w, e, timings, paging)?;
-            trace.save(position, index, "ffn", &w.projected[..rows * h])?;
-            timings.trace("target FFN residual", || {
-                cpu.add(&mut w.hidden[..rows * h], &w.projected[..rows * h]);
-            });
-            return trace.save(position, index, "output", &w.hidden[..rows * h]);
+        match &mut self.ffn {
+            FeedForward::Routed(moe) => {
+                moe.forward(w, e, timings, paging)?;
+            }
+            FeedForward::Dense { gate_up, down } => {
+                let f = c.intermediate_size;
+                let fused = !trace.enabled()
+                    && timings.measure(Phase::Linear, || {
+                        gate_up.run_swiglu(
+                            &w.normalized[..rows * h],
+                            &mut w.middle[..rows * f],
+                            rows,
+                        )
+                    })?;
+                if !fused {
+                    timings.measure(Phase::Linear, || {
+                        gate_up.run(
+                            &w.normalized[..rows * h],
+                            &mut w.gate_up[..rows * 2 * f],
+                            rows,
+                            &mut w.scatter,
+                        )
+                    })?;
+                    timings.measure(Phase::Cpu, || {
+                        cpu.swiglu(&w.gate_up[..rows * 2 * f], &mut w.middle[..rows * f], f)
+                    });
+                }
+                trace.save(position, index, "middle", &w.middle[..rows * f])?;
+                timings.measure(Phase::Linear, || {
+                    down.run(&w.middle[..rows * f], &mut w.projected[..rows * h], rows)
+                })?;
+
+                timings.measure(Phase::Cpu, || {
+                    cpu.add(&mut w.hidden[..rows * h], &w.projected[..rows * h])
+                });
+                return trace.save(position, index, "hidden", &w.hidden[..rows * h]);
+            }
         }
-        let FeedForward::Dense { gate_up, down } = &self.ffn else {
-            unreachable!()
-        };
-        let f = c.intermediate_size;
-        let fused = !trace.enabled()
-            && timings.measure(Phase::Linear, || {
-                gate_up.run_swiglu(&w.normalized[..rows * h], &mut w.middle[..rows * f], rows)
-            })?;
-        if !fused {
-            timings.measure(Phase::Linear, || {
-                gate_up.run(
-                    &w.normalized[..rows * h],
-                    &mut w.gate_up[..rows * 2 * f],
-                    rows,
-                    &mut w.scatter,
-                )
-            })?;
-            timings.measure(Phase::Cpu, || {
-                cpu.swiglu(&w.gate_up[..rows * 2 * f], &mut w.middle[..rows * f], f)
-            });
-        }
-        trace.save(position, index, "middle", &w.middle[..rows * f])?;
-        timings.measure(Phase::Linear, || {
-            down.run(&w.middle[..rows * f], &mut w.projected[..rows * h], rows)
-        })?;
-        timings.measure(Phase::Cpu, || {
+        trace.save(position, index, "ffn", &w.projected[..rows * h])?;
+        timings.trace("target FFN residual", || {
             cpu.add(&mut w.hidden[..rows * h], &w.projected[..rows * h])
         });
-        trace.save(position, index, "hidden", &w.hidden[..rows * h])
+        trace.save(position, index, "output", &w.hidden[..rows * h])
     }
 }

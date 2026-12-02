@@ -106,29 +106,28 @@ impl Qwen35 {
                 hidden[offset * h..end * h].copy_from_slice(&self.work.hidden[..count * h]);
                 normalized[offset * h..end * h].copy_from_slice(&self.work.normalized[..count * h]);
             }
-            let FeedForward::Routed(moe) = &mut layer.ffn else {
-                unreachable!("streamed expert model has routed layers")
-            };
-            ensure!(
-                !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
-                "generation cancelled"
-            );
-            moe.routed(
-                &normalized,
-                &mut routed,
-                &Execution {
-                    config: &self.weights.config,
-                    cpu: &self.weights.cpu,
-                    rows,
-                    position,
-                    index: index as i32,
-                    trace: &self.weights.trace,
-                    rope_positions,
-                    verify: false,
-                },
-                &mut self.phases,
-                self.weights.paging.as_ref(),
-            )?;
+            if let FeedForward::Routed(moe) = &mut layer.ffn {
+                ensure!(
+                    !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+                    "generation cancelled"
+                );
+                moe.routed(
+                    (&normalized, &mut routed),
+                    &mut self.work.moe,
+                    &Execution {
+                        config: &self.weights.config,
+                        cpu: &self.weights.cpu,
+                        rows,
+                        position,
+                        index: index as i32,
+                        trace: &self.weights.trace,
+                        rope_positions,
+                        verify: false,
+                    },
+                    &mut self.phases,
+                    self.weights.paging.as_ref(),
+                )?;
+            }
             for offset in (0..rows).step_by(self.options.chunk) {
                 ensure!(
                     !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
@@ -137,27 +136,31 @@ impl Qwen35 {
                 let end = (offset + self.options.chunk).min(rows);
                 let count = end - offset;
                 self.work.normalized[..count * h].copy_from_slice(&normalized[offset * h..end * h]);
-                self.work.projected[..count * h].copy_from_slice(&routed[offset * h..end * h]);
-                moe.shared(
-                    &mut self.work,
-                    &Execution {
-                        config: &self.weights.config,
-                        cpu: &self.weights.cpu,
-                        rows: count,
-                        position: position + offset,
-                        index: index as i32,
-                        trace: &self.weights.trace,
-                        rope_positions: &rope_positions[offset..end],
-                        verify: false,
-                    },
-                    &mut self.phases,
-                )?;
-                self.weights.trace.save(
-                    position + offset,
-                    index as i32,
-                    "ffn",
-                    &self.work.projected[..count * h],
-                )?;
+                let e = Execution {
+                    config: &self.weights.config,
+                    cpu: &self.weights.cpu,
+                    rows: count,
+                    position: position + offset,
+                    index: index as i32,
+                    trace: &self.weights.trace,
+                    rope_positions,
+                    verify: false,
+                };
+                if let FeedForward::Routed(moe) = &layer.ffn {
+                    self.work.projected[..count * h].copy_from_slice(&routed[offset * h..end * h]);
+                    moe.shared(&mut self.work, &e, &mut self.phases)?;
+                    self.weights.trace.save(
+                        position + offset,
+                        index as i32,
+                        "ffn",
+                        &self.work.projected[..count * h],
+                    )?;
+                } else {
+                    self.work.hidden[..count * h].copy_from_slice(&hidden[offset * h..end * h]);
+                    layer.feed_forward(&mut self.work, &e, &mut self.phases, None)?;
+                    hidden[offset * h..end * h].copy_from_slice(&self.work.hidden[..count * h]);
+                    continue;
+                }
                 self.phases.measure(Phase::Cpu, || {
                     self.weights.cpu.add(
                         &mut hidden[offset * h..end * h],

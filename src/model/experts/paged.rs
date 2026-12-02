@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::Arc, time::Instant};
 
-const STAGING_SLOTS: usize = 32;
+pub(crate) const STAGING_SLOTS: usize = 32;
 
 pub(crate) struct Paging {
     // Reader joins workers before the staging banks and their contexts drop.

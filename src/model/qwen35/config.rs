@@ -13,9 +13,41 @@ pub enum LayerType {
 
 #[derive(Debug, Clone)]
 pub struct MoeConfig {
+    pub dense_layers: usize,
+    pub intermediate: usize,
+    pub routing: Routing,
+    pub layout: ExpertLayout,
     pub experts: usize,
     pub top_k: usize,
     pub shared_intermediate: usize,
+    pub shared_gate: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Routing {
+    Softmax,
+    Sigmoid { scale: f32, normalize: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ExpertLayout {
+    Stacked,
+    Individual,
+}
+
+impl ExpertLayout {
+    pub(super) fn shared_name(self) -> &'static str {
+        match self {
+            Self::Stacked => "shared_expert",
+            Self::Individual => "shared_experts",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum FfnConfig {
+    Dense,
+    Routed(MoeConfig),
 }
 
 #[derive(Debug, Clone)]
@@ -27,7 +59,9 @@ pub struct Config {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub layers: Vec<LayerType>,
-    pub gdn: GdnDimensions,
+    pub gdn: Option<GdnDimensions>,
+    pub zero_centered_norm: bool,
+    pub qk_norm: bool,
     pub conv_kernel: usize,
     pub epsilon: f32,
     pub max_position_embeddings: usize,
@@ -39,10 +73,10 @@ pub struct Config {
     /// Quantization is resolved explicitly, independently of tensor storage.
     pub quantization: Option<Value>,
     pub text_prefix: &'static str,
-    pub moe: Option<MoeConfig>,
+    pub ffn: FfnConfig,
 }
 
-fn dimension(config: &Value, name: &str) -> Result<usize> {
+pub(super) fn dimension(config: &Value, name: &str) -> Result<usize> {
     let value = config[name]
         .as_u64()
         .and_then(|v| usize::try_from(v).ok())
@@ -59,23 +93,25 @@ fn flag(config: &Value, name: &str, default: bool) -> Result<bool> {
 
 impl Config {
     pub fn parse(root: &Value) -> Result<Self> {
-        let nested = match root["model_type"].as_str() {
-            Some(kind) if crate::vision::VisionFamily::from_wrapper(kind).is_some() => true,
-            Some("qwen3_5_text" | "qwen3_5_moe_text") => false,
-            other => anyhow::bail!("expected Qwen3.5/MiniCPM-V 4.7 configuration, got {other:?}"),
+        let (nested, full_attention_only) = match root["model_type"].as_str() {
+            Some("qwen3_5" | "qwen3_5_moe" | "minicpmv4_7") => (true, false),
+            Some("qwen3_5_text" | "qwen3_5_moe_text") => (false, false),
+            Some("minicpm5_moe") => (false, true),
+            other => anyhow::bail!("unsupported gated decoder configuration: {other:?}"),
         };
         let text = if nested {
             root.get("text_config")
                 .filter(|v| v.is_object())
-                .context("missing Qwen3.5 text_config")?
+                .context("missing text_config")?
         } else {
             root
         };
         ensure!(
-            text["model_type"]
-                .as_str()
-                .is_none_or(|s| matches!(s, "qwen3_5_text" | "qwen3_5_moe_text")),
-            "unsupported Qwen3.5 text model type"
+            !nested
+                || text["model_type"]
+                    .as_str()
+                    .is_none_or(|s| matches!(s, "qwen3_5_text" | "qwen3_5_moe_text")),
+            "unsupported nested text model type"
         );
         ensure!(
             text["hidden_act"] == "silu"
@@ -87,8 +123,15 @@ impl Config {
             "Qwen3.5 requires SiLU, attention output gate and no bias/sliding window"
         );
         let hidden_size = dimension(text, "hidden_size")?;
-        let moe = if !text["num_experts"].is_null() {
+        let ffn = if full_attention_only {
+            FfnConfig::Routed(super::minicpm5::parse_experts(text)?)
+        } else if !text["num_experts"].is_null() {
             let m = MoeConfig {
+                dense_layers: 0,
+                intermediate: dimension(text, "moe_intermediate_size")?,
+                routing: Routing::Softmax,
+                layout: ExpertLayout::Stacked,
+                shared_gate: true,
                 experts: dimension(text, "num_experts")?,
                 top_k: dimension(text, "num_experts_per_tok")?,
                 shared_intermediate: dimension(text, "shared_expert_intermediate_size")?,
@@ -97,18 +140,14 @@ impl Config {
                 m.top_k <= m.experts && m.top_k <= 8,
                 "invalid routed expert count"
             );
-            Some(m)
+            FfnConfig::Routed(m)
         } else {
-            None
+            FfnConfig::Dense
         };
-        let intermediate_size = dimension(
-            text,
-            if moe.is_some() {
-                "moe_intermediate_size"
-            } else {
-                "intermediate_size"
-            },
-        )?;
+        let intermediate_size = match &ffn {
+            FfnConfig::Routed(m) if m.dense_layers == 0 => m.intermediate,
+            _ => dimension(text, "intermediate_size")?,
+        };
         let vocab_size = dimension(text, "vocab_size")?;
         ensure!(
             vocab_size <= u32::MAX as usize,
@@ -122,40 +161,58 @@ impl Config {
             "attention heads must be divisible by KV heads"
         );
         let count = dimension(text, "num_hidden_layers")?;
-        let layers: Vec<LayerType> =
-            if let Some(value) = text.get("layer_types").filter(|v| !v.is_null()) {
-                serde_json::from_value(value.clone()).context("invalid Qwen3.5 layer_types")?
-            } else {
-                let interval = text
-                    .get("full_attention_interval")
-                    .map_or(Ok(4), |_| dimension(text, "full_attention_interval"))?;
-                (0..count)
-                    .map(|i| {
-                        if (i + 1) % interval == 0 {
-                            LayerType::FullAttention
-                        } else {
-                            LayerType::LinearAttention
-                        }
-                    })
-                    .collect()
-            };
+        let layers: Vec<LayerType> = if full_attention_only {
+            vec![LayerType::FullAttention; count]
+        } else if let Some(value) = text.get("layer_types").filter(|v| !v.is_null()) {
+            serde_json::from_value(value.clone()).context("invalid Qwen3.5 layer_types")?
+        } else {
+            let interval = text
+                .get("full_attention_interval")
+                .map_or(Ok(4), |_| dimension(text, "full_attention_interval"))?;
+            (0..count)
+                .map(|i| {
+                    if (i + 1) % interval == 0 {
+                        LayerType::FullAttention
+                    } else {
+                        LayerType::LinearAttention
+                    }
+                })
+                .collect()
+        };
         ensure!(
             layers.len() == count,
             "layer_types length does not match num_hidden_layers"
         );
-        let gdn = GdnDimensions::new(
-            dimension(text, "linear_num_key_heads")?,
-            dimension(text, "linear_num_value_heads")?,
-            dimension(text, "linear_key_head_dim")?,
-            dimension(text, "linear_value_head_dim")?,
-        )?;
-        let conv_kernel = dimension(text, "linear_conv_kernel_dim")?;
+        let (gdn, conv_kernel) = if full_attention_only {
+            (None, 0)
+        } else {
+            (
+                Some(GdnDimensions::new(
+                    dimension(text, "linear_num_key_heads")?,
+                    dimension(text, "linear_num_value_heads")?,
+                    dimension(text, "linear_key_head_dim")?,
+                    dimension(text, "linear_value_head_dim")?,
+                )?),
+                dimension(text, "linear_conv_kernel_dim")?,
+            )
+        };
         let epsilon = text["rms_norm_eps"]
             .as_f64()
             .context("missing rms_norm_eps")? as f32;
         ensure!(epsilon.is_finite() && epsilon > 0.0, "invalid rms_norm_eps");
         let max_position_embeddings = dimension(text, "max_position_embeddings")?;
-        let rope = super::rope::from_config(text, head_dim)?;
+        let rope = if full_attention_only {
+            ensure!(
+                text["rope_scaling"].is_null(),
+                "unsupported MiniCPM5 RoPE scaling"
+            );
+            MRope::text(
+                head_dim,
+                text["rope_theta"].as_f64().context("missing rope_theta")? as f32,
+            )?
+        } else {
+            super::rope::from_config(text, head_dim)?
+        };
         let mtp_layers = text.get("mtp_num_hidden_layers").map_or(Ok(0), |v| {
             v.as_u64()
                 .and_then(|v| usize::try_from(v).ok())
@@ -188,6 +245,8 @@ impl Config {
             head_dim,
             layers,
             gdn,
+            zero_centered_norm: !full_attention_only,
+            qk_norm: !full_attention_only,
             conv_kernel,
             epsilon,
             max_position_embeddings,
@@ -201,13 +260,29 @@ impl Config {
             )?,
             eos_tokens,
             quantization: outer_quant.or(inner_quant).cloned(),
-            moe,
+            ffn,
             text_prefix: if nested {
                 "model.language_model"
             } else {
                 "model"
             },
         })
+    }
+
+    pub fn moe(&self) -> Option<&MoeConfig> {
+        match &self.ffn {
+            FfnConfig::Routed(m) if m.dense_layers < self.layers.len() => Some(m),
+            _ => None,
+        }
+    }
+
+    pub(super) fn routed_layer(&self, layer: usize) -> Option<(&MoeConfig, usize)> {
+        let moe = self.moe()?;
+        if layer >= self.layers.len() {
+            return None;
+        }
+        // Packed records begin at the first routed layer.
+        Some((moe, layer.checked_sub(moe.dense_layers)?))
     }
 
     pub fn validate_context(&self, context: usize) -> Result<()> {
@@ -242,7 +317,7 @@ mod tests {
                 .count(),
             10
         );
-        let m = c.moe.unwrap();
+        let m = c.moe().unwrap();
         assert_eq!((m.experts, m.top_k, m.shared_intermediate), (256, 8, 512));
         assert_eq!(c.text_prefix, "model.language_model");
     }
@@ -265,7 +340,7 @@ mod tests {
                 .count(),
             24
         );
-        assert_eq!(c.gdn.state_elements() * 24 * 4, 48 * 1024 * 1024);
+        assert_eq!(c.gdn.unwrap().state_elements() * 24 * 4, 48 * 1024 * 1024);
         assert_eq!(c.rope.rotary_dim(), 64);
         assert_eq!(c.mtp_layers, 1);
         assert!(c.validate_context(32768).is_ok());

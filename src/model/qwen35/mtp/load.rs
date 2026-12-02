@@ -66,8 +66,10 @@ impl Predictor {
                 down: Linear::floating(&backend, store, &format!("{p}.mlp.down_proj"), h, f)?,
             },
             mixer: MixerWeights::Attention {
-                q_norm: vector(store, &format!("{p}.self_attn.q_norm"), c.head_dim)?,
-                k_norm: vector(store, &format!("{p}.self_attn.k_norm"), c.head_dim)?,
+                norms: Some((
+                    vector(store, &format!("{p}.self_attn.q_norm"), c.head_dim)?,
+                    vector(store, &format!("{p}.self_attn.k_norm"), c.head_dim)?,
+                )),
             },
         };
         Ok(Self {

@@ -68,6 +68,7 @@ fn excluded_families_fail_before_loading_tokenizer_or_weights() -> Result<()> {
         "qwen3_5_moe",
         "qwen3_5_moe_text",
         "minicpmv4_7",
+        "minicpm5_moe",
         "bailing_hybrid",
         "unknown",
     ] {

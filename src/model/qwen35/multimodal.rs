@@ -1,6 +1,8 @@
 use super::runtime::Qwen35;
+#[cfg(feature = "vision-encoder")]
 use crate::model::vision::Encoder;
 use crate::model::{LanguageModel, PreparedPrefill};
+#[cfg(feature = "vision-encoder")]
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +14,7 @@ pub(super) struct EmbeddedChunk<'a> {
 }
 
 impl Qwen35 {
+    #[cfg(feature = "vision-encoder")]
     pub(super) fn encode_prepared_image(
         &mut self,
         image: &crate::vision::PreparedImage,
@@ -61,6 +64,15 @@ impl Qwen35 {
             "vision/text hidden size mismatch"
         );
         Ok(feature)
+    }
+
+    #[cfg(not(feature = "vision-encoder"))]
+    pub(super) fn encode_prepared_image(
+        &mut self,
+        _image: &crate::vision::PreparedImage,
+        _cancel: &AtomicBool,
+    ) -> Result<std::sync::Arc<[f32]>> {
+        anyhow::bail!("vision encoder support is disabled in this build")
     }
 
     pub(super) fn consume_prepared(

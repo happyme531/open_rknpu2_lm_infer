@@ -40,21 +40,27 @@ impl Qwen35 {
                 .as_ref()
                 .map_or(0, |w| w.allocated_bytes())
             + self.logits.capacity() * 4;
+        #[cfg(feature = "vision-encoder")]
         let vision = (
             self.vision.is_some(),
             self.vision.as_ref().map_or(0, |v| v.calls),
             self.vision.as_ref().map_or(0, |v| v.hits),
             self.vision.as_ref().map_or(0.0, |v| v.elapsed_ms),
             self.vision.as_ref().map_or(0, |v| v.cache_bytes()),
+            self.vision.as_ref().map(|v| v.device().domain_live_bytes()),
         );
         let draft = self.dflash.as_ref().map(|d| d.stats());
+        #[cfg(not(feature = "vision-encoder"))]
+        let vision = (false, 0, 0, 0.0, 0, None::<u64>);
+        let c = &self.weights.config;
+        let routing = c.moe().map(|m| (m.experts, m.top_k));
         let fields = json!({
             "position":self.sequences.single().position,"layers":self.weights.layers.len(),"architecture":self.info.architecture,
-            "routed_experts":self.weights.config.moe.as_ref().map(|m| m.experts),
-            "experts_per_token":self.weights.config.moe.as_ref().map(|m| m.top_k),
+            "routed_experts":routing.map(|r|r.0),
+            "experts_per_token":routing.map(|r|r.1),
             "expert_min_weight":self.options.experts.min_weight,
             "expert_pruning_renormalize":false,
-            "expert_storage":self.weights.config.moe.as_ref().map(|_| if self.weights.paging.is_some() {"stream"} else {"resident"}),
+            "expert_storage":routing.map(|_| if self.weights.paging.is_some() {"stream"} else {"resident"}),
             "prefill_logical_chunk":self.prompt_chunk_rows(),
             "expert_cache_policy":self.weights.paging.as_ref().map(|_| "per-layer LRU; requested and predicted protection; prompt-tail seed"),
             "expert_paging":self.weights.paging.as_ref().map(|p|p.stats()),
@@ -66,7 +72,7 @@ impl Qwen35 {
             "mapped_weight_bytes":self.loader.store.mapped_bytes(),
             "attention_backend":"native-npu-gqa-stable-softmax","kv_dtype":"float16",
             "lm_head_weight_bits":self.weights.head.bits(),"lm_head_backend":self.weights.head.bits().map(|b| format!("open-rknpu2-w{b}a8")).unwrap_or_else(|| "cpu-floating".into()),
-            "multimodal_enabled":self.vision_config.is_some(),"vision_loaded":vision.0,"vision_iommu_bytes": self.vision.as_ref().map(|v| v.device().domain_live_bytes()),"next_rope_position":self.sequences.single().next_rope_position,
+            "multimodal_enabled":self.vision_config.is_some(),"vision_loaded":vision.0,"vision_iommu_bytes":vision.5,"next_rope_position":self.sequences.single().next_rope_position,
             "vision_encoder_calls":vision.1,"vision_cache_hits":vision.2,
             "vision_dtype":self.options.vision_dtype.as_str(),
             "vision_encoder_ms":vision.3,"vision_feature_cache_bytes":vision.4,

@@ -240,6 +240,15 @@ fn shared_expert(
 }
 
 impl Moe {
+    #[cfg(feature = "backend-qwen35")]
+    pub(crate) fn supports_geometry(hidden: usize, intermediate: usize) -> bool {
+        // Keep these bounds in sync with native valid_w4 and I4_N_TILE_MAX.
+        (64..=8128).contains(&hidden)
+            && hidden.is_multiple_of(64)
+            && (64..=512).contains(&intermediate)
+            && intermediate.is_multiple_of(64)
+    }
+
     pub(crate) fn import_bank(&self, slots: usize) -> Result<ImportBank> {
         let mut b = self.owner.0.lock().unwrap();
         let config = rk_npu_moe_w8_weight_config {

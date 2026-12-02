@@ -120,6 +120,7 @@ Qwen3/Qwen3.5 PPL was remeasured on 2026-10-25 using the first 32 independent 51
 | qwen3 | [Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | qwen3_5 / qwen3_5_text | [Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | qwen3_5_moe (text component only) / qwen3_5_moe_text |  |
+| minicpm5_moe | [MiniCPM5-15B-A2.5B-Midtrain](https://huggingface.co/ml-resources/MiniCPM5-15B-A2.5B-Midtrain) · BF16 checkpoint layout, CPU projections and native NPU attention. Verified with a synthetic checkpoint. |
 | minicpmv4_7 (text component only) | [MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588](https://huggingface.co/happyme531/MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588) (text only) |
 | llama | [MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | granite | [Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588](https://huggingface.co/happyme531/Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588) |
@@ -213,6 +214,8 @@ EXPERT_STORE=/path/to/expert-store # A fast drive connected via M.2 PCIe 3.0 x4 
 Streaming mode requires `--expert-store`. The first startup prepares packed NPU records from the checkpoint, requiring extra time and disk space; subsequent runs reuse a matching expert store. Expert records for the tested MiniCPM-V 4.7 35B-A3B checkpoint occupy approximately 15.2 GiB, in addition to the original model files. Actual disk use depends on the model.
 
 `--expert-cache-percent` controls the percentage of routed experts to cache and defaults to `8`. A larger cache reduces disk reads and improves performance at the cost of more memory.
+
+MiniCPM5 MoE uses the same expert store and enables next-layer expert prefetch by default. Streaming requires a compressed-tensors checkpoint with symmetric per-channel W4 weights and dynamic per-token A8 for every routed gate/up/down projection. BF16 checkpoints continue to run in resident mode with floating weights.
 
 ### Prefix Caching
 

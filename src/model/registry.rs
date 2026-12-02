@@ -44,7 +44,7 @@ const DENSE: Decoder = Decoder {
     supports_streaming: |_| false,
 };
 
-#[cfg(any(feature = "model-qwen35", feature = "model-minicpmv47"))]
+#[cfg(feature = "backend-qwen35")]
 const QWEN35: Decoder = Decoder {
     load: |options, root| {
         Ok(Box::new(super::qwen35::Qwen35::load_from_config(
@@ -58,12 +58,7 @@ const QWEN35: Decoder = Decoder {
     }),
     speculative: true,
     supports_streaming: |root| {
-        matches!(
-            root["model_type"].as_str(),
-            Some("qwen3_5_moe" | "qwen3_5_moe_text")
-        ) || root["text_config"]["num_experts"]
-            .as_u64()
-            .is_some_and(|n| n > 0)
+        super::qwen35::config::Config::parse(root).is_ok_and(|config| config.moe().is_some())
     },
 };
 
@@ -104,6 +99,15 @@ const FAMILIES: &[Family] = &[
         model_types: &["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"],
         decoder: &QWEN35,
     },
+    #[cfg(feature = "model-minicpm5-moe")]
+    Family {
+        name: "minicpm5-moe",
+        model_types: &["minicpm5_moe"],
+        decoder: &Decoder {
+            speculative: false,
+            ..QWEN35
+        },
+    },
     #[cfg(feature = "model-minicpmv47")]
     Family {
         name: "minicpmv47",
@@ -123,7 +127,7 @@ pub fn build_info() -> Value {
         "project_name": crate::PROJECT_NAME,
         "version": env!("CARGO_PKG_VERSION"),
         "model_families": FAMILIES.iter().map(|f| json!({"name":f.name,"model_types":f.model_types})).collect::<Vec<_>>(),
-        "capabilities": {"vision":true,"draft_dflash":true}
+        "capabilities": {"vision":cfg!(feature = "vision-encoder"),"draft_dflash":true}
     })
 }
 
@@ -162,6 +166,7 @@ mod tests {
                 &["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"][..],
                 cfg!(feature = "model-qwen35"),
             ),
+            (&["minicpm5_moe"][..], cfg!(feature = "model-minicpm5-moe")),
             (&["minicpmv4_7"][..], cfg!(feature = "model-minicpmv47")),
             (&["bailing_hybrid"][..], cfg!(feature = "model-ling3tiny")),
         ] {

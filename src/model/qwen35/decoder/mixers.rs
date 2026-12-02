@@ -31,7 +31,8 @@ impl MixerWeights {
         let h = c.hidden_size;
         let attended_width = match self {
             MixerWeights::Recurrent(weights) => {
-                let (cw, vw, hv) = (c.gdn.conv_width(), c.gdn.value_width(), c.gdn.value_heads());
+                let gdn = c.gdn.expect("recurrent mixer dimensions");
+                let (cw, vw, hv) = (gdn.conv_width(), gdn.value_width(), gdn.value_heads());
                 let width = cw + vw + 2 * hv;
                 timings.stage(Phase::Linear, "target GDN input projection", || {
                     inputs.run(
@@ -64,7 +65,7 @@ impl MixerWeights {
                             } else {
                                 0.
                             };
-                            let input = Projected::from_merged(c.gdn, span.rows.len(), mixed)?;
+                            let input = Projected::from_merged(gdn, span.rows.len(), mixed)?;
                             let output = &mut w.attended[first * vw..end * vw];
                             if verify {
                                 output.copy_from_slice(state.verify(
@@ -89,7 +90,7 @@ impl MixerWeights {
                 }
                 vw
             }
-            MixerWeights::Attention { q_norm, k_norm } => {
+            MixerWeights::Attention { norms } => {
                 let (q, kv, d) = (
                     c.num_attention_heads * c.head_dim,
                     c.num_key_value_heads * c.head_dim,
@@ -115,22 +116,24 @@ impl MixerWeights {
                         w.key[t * kv..(t + 1) * kv].copy_from_slice(&row[2 * q..2 * q + kv]);
                         w.value[t * kv..(t + 1) * kv].copy_from_slice(&row[2 * q + kv..]);
                     }
-                    norm::rms_norm(
-                        &w.query[..rows * q],
-                        q_norm,
-                        c.epsilon,
-                        true,
-                        &mut w.norm_temp[..rows * q],
-                    )?;
-                    w.query[..rows * q].copy_from_slice(&w.norm_temp[..rows * q]);
-                    norm::rms_norm(
-                        &w.key[..rows * kv],
-                        k_norm,
-                        c.epsilon,
-                        true,
-                        &mut w.norm_temp[..rows * kv],
-                    )?;
-                    w.key[..rows * kv].copy_from_slice(&w.norm_temp[..rows * kv]);
+                    if let Some((q_norm, k_norm)) = norms {
+                        norm::rms_norm(
+                            &w.query[..rows * q],
+                            q_norm,
+                            c.epsilon,
+                            true,
+                            &mut w.norm_temp[..rows * q],
+                        )?;
+                        w.query[..rows * q].copy_from_slice(&w.norm_temp[..rows * q]);
+                        norm::rms_norm(
+                            &w.key[..rows * kv],
+                            k_norm,
+                            c.epsilon,
+                            true,
+                            &mut w.norm_temp[..rows * kv],
+                        )?;
+                        w.key[..rows * kv].copy_from_slice(&w.norm_temp[..rows * kv]);
+                    }
                     Ok(())
                 })?;
                 for span in spans {

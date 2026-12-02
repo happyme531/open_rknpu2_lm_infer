@@ -1,5 +1,5 @@
 use super::{
-    config::{Config, LayerType},
+    config::{Config, ExpertLayout, LayerType},
     decoder::{Buffers, FeedForward, Layer, LayerSeqState, MixerWeights as DecoderMixer},
     head,
     runtime::{Qwen35, SeqState, Weights},
@@ -37,18 +37,17 @@ pub(super) fn load(
     let start = Instant::now();
     crate::model::registry::require(&raw)?;
     let config = Config::parse(&raw)?;
+    let moe = config.moe();
     ensure!(
-        config.moe.is_none() || options.prefill_ubatches == 1,
+        moe.is_none() || options.prefill_ubatches == 1,
         "MoE checkpoints require --prefill-ubatches 1"
     );
-    let expert_slots = config
-        .moe
-        .as_ref()
+    let expert_slots = moe
         .map(|m| options.experts.slots(m.experts, m.top_k))
         .transpose()?
         .unwrap_or(0);
     if options.experts.storage == crate::model::experts::Storage::Stream
-        && let Some(m) = &config.moe
+        && let Some(m) = moe
     {
         eprintln!(
             "expert cache: {}% -> {expert_slots}/{} routed experts per layer ({:.3}% effective)",
@@ -57,10 +56,6 @@ pub(super) fn load(
             100. * expert_slots as f64 / m.experts as f64
         );
     }
-    ensure!(
-        config.moe.is_none() || [1, 3, 7].contains(&options.npu_mask),
-        "MoE requires NPU mask 1/3/7"
-    );
     config.validate_context(options.context)?;
     ensure!(
         options.chunk > 0 && options.chunk <= options.context,
@@ -74,39 +69,73 @@ pub(super) fn load(
     let mut quant_config = raw.clone();
     quant_config["quantization_config"] = config.quantization.clone().unwrap_or(Value::Null);
     let loader = Arc::new(QuantLoader::open(&options.path, &quant_config)?);
-    let expert_store = if let Some(m) = &config.moe {
-        if let Some(directory) = &options.experts.cache {
-            Some(crate::model::experts::prepare::open(
-                directory,
-                crate::model::experts::store::Geometry {
-                    native_version: crate::npu::Moe::blob_version(),
-                    packing_revision: EXPERT_PACKING_REVISION,
-                    layers: config.layers.len(),
-                    experts: m.experts,
-                    hidden: config.hidden_size,
-                    intermediate: config.intermediate_size,
-                    down_bits: 4,
-                },
-                &options,
-                || loader.source_stamps(),
-                |layer, expert| {
-                    let result = cpu.pool.install(|| {
-                        loader.expert(
-                            &format!("{}.layers.{layer}.mlp.experts", config.text_prefix),
-                            expert,
-                            config.hidden_size,
-                            config.intermediate_size,
-                        )
-                    })?;
-                    if expert + 1 == m.experts {
-                        loader.store.release_pages()?;
+    let grouped_mask = [1, 3, 7].contains(&options.npu_mask);
+    let grouped = config
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(layer, _)| {
+            let Some((m, _)) = config.routed_layer(layer) else {
+                return Ok(false);
+            };
+            if matches!(m.layout, ExpertLayout::Stacked) {
+                return Ok(true);
+            }
+            if !crate::npu::Moe::supports_geometry(config.hidden_size, m.intermediate)
+                || (!grouped_mask && options.experts.cache.is_none())
+            {
+                return Ok(false);
+            }
+            let prefix = format!("{}.layers.{layer}.mlp.experts", config.text_prefix);
+            for expert in 0..m.experts {
+                for proj in ["gate_proj", "up_proj", "down_proj"] {
+                    let name = format!("{prefix}.{expert}.{proj}");
+                    if !loader.quantized(&name) || loader.bits(&name)? != 4 {
+                        return Ok(false);
                     }
-                    Ok(result)
-                },
-            )?)
-        } else {
-            None
-        }
+                }
+            }
+            Ok(true)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        !grouped.contains(&true) || grouped_mask,
+        "grouped MoE requires NPU mask 1/3/7"
+    );
+    let expert_store = if let (Some(m), Some(directory)) = (moe, &options.experts.cache) {
+        ensure!(
+            grouped[m.dense_layers..].iter().all(|&g| g),
+            "--expert-store requires W4A8 routed expert projections and grouped MoE dimensions in every routed layer"
+        );
+        Some(crate::model::experts::prepare::open(
+            directory,
+            crate::model::experts::store::Geometry {
+                native_version: crate::npu::Moe::blob_version(),
+                packing_revision: EXPERT_PACKING_REVISION,
+                layers: config.layers.len() - m.dense_layers,
+                experts: m.experts,
+                hidden: config.hidden_size,
+                intermediate: m.intermediate,
+                down_bits: 4,
+            },
+            &options,
+            || loader.source_stamps(),
+            |record, expert| {
+                let layer = record + m.dense_layers;
+                let result = cpu.pool.install(|| {
+                    loader.expert(
+                        &format!("{}.layers.{layer}.mlp.experts", config.text_prefix),
+                        expert,
+                        config.hidden_size,
+                        m.intermediate,
+                    )
+                })?;
+                if expert + 1 == m.experts {
+                    loader.store.release_pages()?;
+                }
+                Ok(result)
+            },
+        )?)
     } else {
         None
     };
@@ -147,7 +176,7 @@ pub(super) fn load(
     )?;
     let mut device_options = options.clone();
     if let Some(batch) = batch_config
-        && config.moe.is_some()
+        && moe.is_some()
     {
         // Grouped expert GEMMs consume the combined rows. Individual mixer
         // spans are still bounded by the configured prompt ubatch.
@@ -155,6 +184,7 @@ pub(super) fn load(
     }
     let mut backends = vec![Backend::new(&device_options, 15)?];
     let mut reserved_bytes = 0;
+    let mut staging_reserved = false;
     let mut pending = Vec::with_capacity(config.layers.len());
     let slots = batch_config.map_or(1, |config| config.slots);
     let mut mixers: Vec<Vec<LayerSeqState>> = (0..slots)
@@ -166,37 +196,29 @@ pub(super) fn load(
         let f = config.intermediate_size;
         let q = config.num_attention_heads * config.head_dim;
         let kv = config.num_key_value_heads * config.head_dim;
-        let inputs = match kind {
-            LayerType::LinearAttention => vec![
+        let (inputs, out, out_k) = match kind {
+            LayerType::LinearAttention => {
+                let gdn = config.gdn.expect("recurrent mixer dimensions");
                 (
-                    format!("{p}.linear_attn.in_proj_qkv"),
-                    config.gdn.conv_width(),
-                ),
-                (
-                    format!("{p}.linear_attn.in_proj_z"),
-                    config.gdn.value_width(),
-                ),
-                (
-                    format!("{p}.linear_attn.in_proj_a"),
-                    config.gdn.value_heads(),
-                ),
-                (
-                    format!("{p}.linear_attn.in_proj_b"),
-                    config.gdn.value_heads(),
-                ),
-            ],
-            LayerType::FullAttention => vec![
-                (format!("{p}.self_attn.q_proj"), 2 * q),
-                (format!("{p}.self_attn.k_proj"), kv),
-                (format!("{p}.self_attn.v_proj"), kv),
-            ],
-        };
-        let (out, out_k) = match kind {
-            LayerType::LinearAttention => (
-                format!("{p}.linear_attn.out_proj"),
-                config.gdn.value_width(),
+                    vec![
+                        (format!("{p}.linear_attn.in_proj_qkv"), gdn.conv_width()),
+                        (format!("{p}.linear_attn.in_proj_z"), gdn.value_width()),
+                        (format!("{p}.linear_attn.in_proj_a"), gdn.value_heads()),
+                        (format!("{p}.linear_attn.in_proj_b"), gdn.value_heads()),
+                    ],
+                    format!("{p}.linear_attn.out_proj"),
+                    gdn.value_width(),
+                )
+            }
+            LayerType::FullAttention => (
+                vec![
+                    (format!("{p}.self_attn.q_proj"), 2 * q),
+                    (format!("{p}.self_attn.k_proj"), kv),
+                    (format!("{p}.self_attn.v_proj"), kv),
+                ],
+                format!("{p}.self_attn.o_proj"),
+                q,
             ),
-            LayerType::FullAttention => (format!("{p}.self_attn.o_proj"), q),
         };
         let gu = vec![
             (format!("{p}.mlp.gate_proj"), f),
@@ -204,26 +226,49 @@ pub(super) fn load(
         ];
         let down = format!("{p}.mlp.down_proj");
         let mut estimate = 0usize;
-        for (name, n, k) in inputs
-            .iter()
-            .chain(gu.iter().filter(|_| config.moe.is_none()))
-            .map(|(name, n)| (name, *n, h))
-            .chain([(&out, h, out_k)])
-            .chain(config.moe.is_none().then_some((&down, h, f)))
-        {
-            if !loader.quantized(name) {
-                continue;
+        let routed = config.routed_layer(i);
+        let dense = routed.is_none();
+        let mut account = |name: &str, n: usize, k: usize| -> Result<()> {
+            if loader.quantized(name) {
+                let bits = loader.bits(name)? as usize;
+                estimate += n.div_ceil(64) * 64 * k.div_ceil(32) * 32 * bits / 8 + n * 8 + 65536;
             }
-            let bits = loader.bits(name)? as usize;
-            estimate += n.div_ceil(64) * 64 * k.div_ceil(32) * 32 * bits / 8 + n * 8 + 65536;
+            Ok(())
+        };
+        for (name, n) in inputs.iter().chain(gu.iter().filter(|_| dense)) {
+            account(name, *n, h)?;
         }
-        if let Some(m) = &config.moe {
-            let experts = if paging.is_some() {
-                expert_slots
-            } else {
-                m.experts
-            };
-            estimate += experts * h * f * 3 / 2 + experts * h * 4 + m.shared_intermediate * h * 3;
+        account(&out, h, out_k)?;
+        if dense {
+            account(&down, h, f)?;
+        }
+        if let Some((m, _)) = routed {
+            let shared = format!("{p}.mlp.{}", m.layout.shared_name());
+            let f = m.shared_intermediate;
+            if matches!(m.layout, ExpertLayout::Individual) {
+                account(&format!("{shared}.gate_proj"), f, h)?;
+                account(&format!("{shared}.up_proj"), f, h)?;
+                account(&format!("{shared}.down_proj"), h, f)?;
+            }
+            let f = m.intermediate;
+            if grouped[i] {
+                let experts = if paging.is_some() {
+                    expert_slots
+                } else {
+                    m.experts
+                };
+                estimate += experts * (h * f * 3 / 2 + h * 4);
+                if matches!(m.layout, ExpertLayout::Stacked) {
+                    estimate += h * m.shared_intermediate * 3;
+                }
+            } else if config.quantization.is_some() {
+                for id in 0..m.experts {
+                    let expert = format!("{p}.mlp.experts.{id}");
+                    account(&format!("{expert}.gate_proj"), f, h)?;
+                    account(&format!("{expert}.up_proj"), f, h)?;
+                    account(&format!("{expert}.down_proj"), h, f)?;
+                }
+            }
         }
         let kv = if *kind == LayerType::FullAttention {
             kv_bytes
@@ -234,16 +279,23 @@ pub(super) fn load(
         // and draft into the available domains. Its CPU GDN and small shared
         // FFN leave 256 MiB of the 2 GiB IOVA range for workspaces/alignment.
         // Dense and streamed models retain the larger workspace reserve.
-        let budget = if config.moe.is_some() && paging.is_none() {
+        let budget = if routed.is_some() && paging.is_none() {
             (2usize << 30) - (256 << 20)
         } else {
             1usize << 30
         };
+        let staging = if paging.is_some() && options.experts.prefetch {
+            routed.map_or(0, |(m, _)| {
+                crate::model::experts::paged::STAGING_SLOTS * (h * m.intermediate * 3 / 2 + h * 4)
+            })
+        } else {
+            0
+        };
         ensure!(
-            estimate + kv < budget,
-            "Qwen3.5 layer {i} exceeds IOMMU domain budget: weights={estimate}, KV={kv}, budget={budget}"
+            estimate + kv + staging < budget,
+            "Qwen3.5 layer {i} exceeds IOMMU domain budget: weights={estimate}, KV={kv}, staging={staging}, budget={budget}"
         );
-        if reserved_bytes + estimate + kv > budget {
+        if reserved_bytes + estimate + kv + if staging_reserved { 0 } else { staging } > budget {
             ensure!(
                 backends.len() < 15,
                 "no IOMMU domain for Qwen3.5 layer {i}: weights={estimate}, KV={kv}, budget={budget}"
@@ -254,31 +306,22 @@ pub(super) fn load(
                 "no IOMMU domain for cold expert staging"
             );
             reserved_bytes = 0;
+            staging_reserved = false;
         }
         let backend = backends.last().unwrap();
         let mixer = match kind {
             LayerType::LinearAttention => {
+                let gdn = config.gdn.expect("recurrent mixer dimensions");
                 let name = format!("{p}.linear_attn");
                 let conv = loader.store.get(&format!("{name}.conv1d.weight"))?;
-                conv.require_shape(
-                    &[config.gdn.conv_width(), 1, config.conv_kernel],
-                    "GDN conv1d",
-                )?;
+                conv.require_shape(&[gdn.conv_width(), 1, config.conv_kernel], "GDN conv1d")?;
                 let weights = MixerWeights::new(
-                    config.gdn,
+                    gdn,
                     config.conv_kernel,
                     conv.floats()?,
-                    vector(&loader, &format!("{name}.A_log"), config.gdn.value_heads())?,
-                    vector(
-                        &loader,
-                        &format!("{name}.dt_bias"),
-                        config.gdn.value_heads(),
-                    )?,
-                    vector(
-                        &loader,
-                        &format!("{name}.norm.weight"),
-                        config.gdn.value_dim(),
-                    )?,
+                    vector(&loader, &format!("{name}.A_log"), gdn.value_heads())?,
+                    vector(&loader, &format!("{name}.dt_bias"), gdn.value_heads())?,
+                    vector(&loader, &format!("{name}.norm.weight"), gdn.value_dim())?,
                     config.epsilon,
                 )?;
                 for seq in &mut mixers {
@@ -288,7 +331,7 @@ pub(super) fn load(
                         8.max(options.speculation.window() + 1)
                     };
                     seq.push(LayerSeqState::Recurrent(Box::new(LayerState::new(
-                        config.gdn,
+                        gdn,
                         config.conv_kernel,
                         verify,
                     )?)));
@@ -320,20 +363,30 @@ pub(super) fn load(
                     };
                     seq.push(LayerSeqState::Attention(cache));
                 }
-                DecoderMixer::Attention {
-                    q_norm: vector(
-                        &loader,
-                        &format!("{p}.self_attn.q_norm.weight"),
-                        config.head_dim,
-                    )?,
-                    k_norm: vector(
-                        &loader,
-                        &format!("{p}.self_attn.k_norm.weight"),
-                        config.head_dim,
-                    )?,
+                if !config.qk_norm {
+                    DecoderMixer::Attention { norms: None }
+                } else {
+                    DecoderMixer::Attention {
+                        norms: Some((
+                            vector(
+                                &loader,
+                                &format!("{p}.self_attn.q_norm.weight"),
+                                config.head_dim,
+                            )?,
+                            vector(
+                                &loader,
+                                &format!("{p}.self_attn.k_norm.weight"),
+                                config.head_dim,
+                            )?,
+                        )),
+                    }
                 }
             }
         };
+        if !staging_reserved && staging > 0 {
+            reserved_bytes += staging;
+            staging_reserved = true;
+        }
         reserved_bytes += estimate + kv;
         pending.push((
             p,
@@ -359,7 +412,7 @@ pub(super) fn load(
             post_norm: vector(&loader, &format!("{p}.post_attention_layernorm.weight"), h)?,
             inputs: Projection::load(backend, &loader, &cpu, inputs, h)?,
             output: Linear::load(backend, &loader, &cpu, &out, h, out_k)?,
-            ffn: if config.moe.is_some() {
+            ffn: if config.routed_layer(i).is_some() {
                 FeedForward::Routed(Box::new(super::moe::Routed::load(
                     backend,
                     &loader,
@@ -371,6 +424,7 @@ pub(super) fn load(
                         options: &options,
                         store: expert_store.as_ref(),
                         paging: paging.as_ref(),
+                        grouped: grouped[i],
                     },
                 )?))
             } else {
@@ -382,7 +436,8 @@ pub(super) fn load(
             mixer,
         });
         eprintln!(
-            "loaded Qwen3.5 layer {}/{} ({kind:?})",
+            "loaded {} layer {}/{} ({kind:?})",
+            raw["model_type"].as_str().unwrap(),
             i + 1,
             config.layers.len()
         );
@@ -396,7 +451,11 @@ pub(super) fn load(
         config.tie_word_embeddings,
     )?;
     let mut work = Buffers::new(&config, batch_config.map_or(options.chunk, |c| c.max_rows));
-    if config.moe.is_none() && crate::npu::GatedDelta::supports(config.gdn, config.conv_kernel) {
+    if moe.is_none()
+        && config
+            .gdn
+            .is_some_and(|gdn| crate::npu::GatedDelta::supports(gdn, config.conv_kernel))
+    {
         work.recurrent =
             crate::layers::gated_delta::Scratch::with_npu(backends.last().unwrap().clone());
     }
@@ -407,7 +466,10 @@ pub(super) fn load(
     };
     let secondary_work = secondary.as_ref().map(|lane| {
         let mut work = Buffers::new(&config, batch_config.map_or(options.chunk, |c| c.max_rows));
-        if crate::npu::GatedDelta::supports(config.gdn, config.conv_kernel) {
+        if config
+            .gdn
+            .is_some_and(|gdn| crate::npu::GatedDelta::supports(gdn, config.conv_kernel))
+        {
             work.recurrent = crate::layers::gated_delta::Scratch::with_npu(
                 lane.backend(backends.last().unwrap()),
             );
@@ -472,9 +534,12 @@ pub(super) fn load(
         checkpoints,
     );
     let logits = Vec::with_capacity(batch_config.map_or(0, |c| c.slots * info.vocab_size));
+    #[cfg(feature = "vision-encoder")]
     let vision_config = crate::vision::VisionFamily::from_config(&raw)
         .filter(|family| loader.store.contains(family.patch_weight()))
         .map(|_| raw);
+    #[cfg(not(feature = "vision-encoder"))]
+    let vision_config = None;
     Ok(Qwen35 {
         options,
         info,
@@ -502,6 +567,7 @@ pub(super) fn load(
         phases,
         mtp_available,
         vision_config,
+        #[cfg(feature = "vision-encoder")]
         vision: None,
         round: None,
         mtp: None,

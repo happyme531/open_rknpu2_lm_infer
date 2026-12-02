@@ -50,7 +50,7 @@ pub(crate) use prefill::PrefillStep;
 pub use prefill::PreparedPrefill;
 mod speculation;
 pub use speculation::{SpeculativeConfig, SpeculativeType};
-#[cfg(any(feature = "model-qwen35", feature = "model-minicpmv47"))]
+#[cfg(feature = "backend-qwen35")]
 pub mod qwen35;
 mod registry;
 #[cfg(feature = "vision-encoder")]

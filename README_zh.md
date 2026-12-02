@@ -120,6 +120,7 @@ Qwen3/Qwen3.5 PPL 于 2026-10-25 重测，使用 WikiText-2 raw test 的前 32 �
 | qwen3 | [Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | qwen3_5 / qwen3_5_text | [Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | qwen3_5_moe (仅文本部分) / qwen3_5_moe_text |  |
+| minicpm5_moe | [MiniCPM5-15B-A2.5B-Midtrain](https://huggingface.co/ml-resources/MiniCPM5-15B-A2.5B-Midtrain) · BF16 权重布局，线性层在 CPU 执行，注意力使用 NPU。验证使用合成 checkpoint。 |
 | minicpmv4_7 (仅文本部分) | [MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588](https://huggingface.co/happyme531/MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588)（仅文本） |
 | llama | [MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | granite | [Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588](https://huggingface.co/happyme531/Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588) |
@@ -210,6 +211,8 @@ EXPERT_STORE=/path/to/expert-store # 强烈建议使用m.2 pcie3.0 x4接口连�
 流式模式必须指定 `--expert-store`。首次启动会从 checkpoint 准备 NPU 打包记录，需要额外时间和磁盘空间；之后会复用匹配的专家库。已测试的 MiniCPM-V 4.7 35B-A3B checkpoint 的专家记录约占 15.2 GiB，原模型文件还需另计；实际空间取决于模型。
 
 `--expert-cache-percent` 控制缓存的路由专家百分比。默认为 `8`。增大缓存会减少读盘，提高性能，但占用更多内存。
+
+MiniCPM5 MoE 同样使用这套专家库，默认启用下一层专家预取。流式运行要求 compressed-tensors checkpoint 的所有路由专家 gate/up/down 投影采用对称逐通道 W4 权重和动态逐 token A8。BF16 checkpoint 可继续以常驻模式运行，加载过程保留浮点权重。
 
 ### 前缀缓存
 

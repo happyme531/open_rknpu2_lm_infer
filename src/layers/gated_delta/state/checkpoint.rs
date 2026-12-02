@@ -46,7 +46,7 @@ impl LayerState {
     }
 }
 
-#[cfg(any(feature = "model-qwen35", feature = "model-minicpmv47"))]
+#[cfg(feature = "backend-qwen35")]
 impl LayerState {
     pub(crate) fn swap_checkpoint(&mut self, buf: &mut Snapshot) {
         debug_assert!(self.pending.is_none());
@@ -63,7 +63,7 @@ impl LayerState {
     }
 }
 
-#[cfg(all(test, any(feature = "model-qwen35", feature = "model-minicpmv47")))]
+#[cfg(all(test, feature = "backend-qwen35"))]
 #[test]
 fn pooled_gdn_restores_both_buffers_and_position() -> Result<()> {
     let dim = GdnDimensions::new(1, 1, 2, 2)?;

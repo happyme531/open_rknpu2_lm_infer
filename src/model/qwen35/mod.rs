@@ -8,6 +8,7 @@ mod execution;
 mod features;
 mod head;
 mod load;
+mod minicpm5;
 mod moe;
 mod mtp;
 mod multimodal;

@@ -84,6 +84,7 @@ pub struct Qwen35 {
     pub(super) phases: Timings,
     pub(super) mtp_available: bool,
     pub(super) vision_config: Option<serde_json::Value>,
+    #[cfg(feature = "vision-encoder")]
     pub(super) vision: Option<crate::model::vision::Encoder>,
     pub(super) round: Option<super::transaction::Round>,
     pub(super) mtp: Option<super::mtp::Predictor>,
@@ -296,7 +297,7 @@ impl Qwen35 {
                 &self.work.hidden[..rows * h],
                 &self.weights.final_norm,
                 self.weights.config.epsilon,
-                true,
+                self.weights.config.zero_centered_norm,
                 &mut self.work.normalized[..rows * h],
             )?;
             let vocab = self.info.vocab_size;
