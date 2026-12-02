@@ -115,7 +115,8 @@ impl Encoder {
         let mut stages = StageTimer::new(self.profile_ms.is_some());
         let w = &self.weights;
         let c = &w.config;
-        let rows = image.grid[1] * image.grid[2];
+        let (grid, patches) = image.qwen35()?;
+        let rows = grid[1] * grid[2];
         let h = c.hidden;
         let mut attention = w.backend.full_attention(c.heads, h / c.heads, rows)?;
         let mut hidden = vec![T::default(); rows * h];
@@ -127,20 +128,13 @@ impl Encoder {
         let mut attended = hidden.clone();
         let mut projected = hidden.clone();
         let mut ff = vec![T::default(); rows * c.intermediate];
-        let positions = math::patch_positions(image.grid[1], image.grid[2]);
+        let positions = math::patch_positions(grid[1], grid[2]);
         stages.mark("allocation");
         let rotary = T::prepare_rotary(c.heads, h / c.heads, &positions)?;
         stages.mark("rope_prepare");
-        T::linear(&w.patch, &T::input(&image.patches), &mut hidden, rows)?;
+        T::linear(&w.patch, &T::input(patches), &mut hidden, rows)?;
         stages.mark("patch_linear");
-        T::position(
-            &mut hidden,
-            &w.position,
-            h,
-            c.side,
-            image.grid[1],
-            image.grid[2],
-        )?;
+        T::position(&mut hidden, &w.position, h, c.side, grid[1], grid[2])?;
         T::trace(&self.trace, -1, "vision_patch_position", &hidden)?;
         stages.mark("position");
         for (index, block) in w.blocks.iter().enumerate() {

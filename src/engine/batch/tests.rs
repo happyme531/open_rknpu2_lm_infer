@@ -535,13 +535,22 @@ async fn repeatedly_preempted_request_keeps_history_and_original_usage() -> Resu
         let mut queued = rx.try_recv()?;
         queued.job.input.next_position = 1;
         queued.job.input.positions = vec![[0; 3]; 2];
-        queued.job.input.images.push(crate::input::ImageSpan {
-            start: 0,
-            image: Arc::new(crate::vision::PreparedImage {
+        queued
+            .job
+            .input
+            .images
+            .push(std::sync::Arc::new(crate::vision::PreparedImage {
                 identity: [1; 32],
-                grid: [1, 2, 2],
-                patches: vec![0.; 4 * 1536].into(),
-            }),
+                data: crate::vision::PreparedImageData::Qwen35 {
+                    grid: [1, 2, 2],
+                    patches: vec![0.; 4 * 1536].into(),
+                },
+            }));
+        queued.job.input.image_spans.push(crate::input::VisualSpan {
+            start: 0,
+            image_index: 0,
+            feature_offset: 0,
+            tokens: 1,
         });
         let mut waiting = Waiting::new(queued, sender.wake.clone());
         let mut encodes = 0;

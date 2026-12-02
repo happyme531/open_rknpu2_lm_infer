@@ -42,7 +42,7 @@ pub(super) fn plan(
         let is_user = input.user_starts.contains(&position);
         let is_last_user = Some(position) == last_user;
         let has_image = input
-            .images
+            .image_spans
             .iter()
             .any(|s| s.start < end && s.end() > position);
         let checkpoint = enabled

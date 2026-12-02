@@ -82,19 +82,24 @@ fn vision_profiles(mut options: ModelOptions, images: Vec<PathBuf>) -> Result<Va
     for path in images {
         let image = processor
             .prepare(&std::fs::read(&path).with_context(|| format!("read {}", path.display()))?)?;
-        let m = image.grid[1] * image.grid[2];
+        let m = image.patch_rows();
+        let (width, height, grids) = match &image.data {
+            crate::vision::PreparedImageData::Qwen35 {
+                grid: [_, h, w], ..
+            } => (w * 16, h * 16, vec![[*h, *w]]),
+            crate::vision::PreparedImageData::MiniCpmV47 { crops, .. } => {
+                let [h, w] = crops[0].grid_hw;
+                (w * 14, h * 14, crops.iter().map(|c| c.grid_hw).collect())
+            }
+        };
         eprintln!(
-            "Vision input {}: {}x{}, {} patches, {} image tokens",
+            "Vision input {}: {width}x{height}, {m} patches across {} crops, {} image tokens",
             path.display(),
-            image.grid[2] * 16,
-            image.grid[1] * 16,
-            m,
+            grids.len(),
             image.tokens()
         );
-        inputs.push(
-            json!({"path":path, "width":image.grid[2]*16, "height":image.grid[1]*16,
-            "patches":m, "image_tokens":image.tokens()}),
-        );
+        inputs.push(json!({"path":path, "width":width, "height":height,
+            "grid_hw":grids, "patches":m, "image_tokens":image.tokens()}));
         rows.push(m);
     }
     if rows.is_empty() {

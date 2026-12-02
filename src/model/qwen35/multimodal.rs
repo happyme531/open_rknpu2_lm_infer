@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Copy)]
 pub(super) struct EmbeddedChunk<'a> {
     pub positions: &'a [[usize; 3]],
-    pub features: &'a [(usize, std::sync::Arc<[f32]>)],
+    pub features: &'a [(usize, &'a [f32])],
 }
 
 impl Qwen35 {
@@ -77,19 +77,36 @@ impl Qwen35 {
             .begin_prepared(start..input.tokens.len(), plan_id)?;
         let result = (|| {
             self.reserve(input.tokens.len())?;
-            let mut features = Vec::new();
-            let images = input.images.iter().filter(|s| s.end() > start).count();
-            for (index, span) in input.images.iter().filter(|s| s.end() > start).enumerate() {
+            let spans = || input.image_spans.iter().filter(|s| s.end() > start);
+            let mut needed = vec![false; input.images.len()];
+            for span in spans() {
+                needed[span.image_index] = true;
+            }
+            let total = needed.iter().filter(|&&need| need).count();
+            let mut encoded = vec![None; input.images.len()];
+            for (completed, i) in needed
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, need)| need.then_some(i))
+                .enumerate()
+            {
                 if let Some(progress) = progress.as_mut() {
-                    progress(crate::progress::ModelProgress::Vision {
-                        completed: index,
-                        total: images,
-                    });
+                    progress(crate::progress::ModelProgress::Vision { completed, total });
                 }
                 ensure!(!cancel.load(Ordering::Relaxed), "generation cancelled");
-                let feature = self.encode_prepared_image(&span.image, cancel)?;
-                features.push((span.start, feature));
+                encoded[i] = Some(self.encode_prepared_image(&input.images[i], cancel)?);
             }
+            let hidden = self.weights.config.hidden_size;
+            let features: Vec<_> = spans()
+                .map(|span| {
+                    let start = span.feature_offset * hidden;
+                    let end = start + span.tokens * hidden;
+                    (
+                        span.start,
+                        &encoded[span.image_index].as_ref().unwrap()[start..end],
+                    )
+                })
+                .collect();
             let mut rows = 0;
             if let Some(progress) = progress.as_mut() {
                 progress(crate::progress::ModelProgress::Prefill {

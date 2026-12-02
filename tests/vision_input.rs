@@ -1,7 +1,7 @@
 use anyhow::Result;
 use open_rknpu2_lm_infer::{
     input::PreparedInput,
-    vision::{ImageProcessor, PreparedImage},
+    vision::{ImageProcessor, PreparedImage, PreparedImageData},
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -27,13 +27,17 @@ fn multi_image_expansion_uses_spatial_axes_then_compressed_text_positions() -> R
     let images = vec![
         Arc::new(PreparedImage {
             identity: [1; 32],
-            grid: [1, 4, 6],
-            patches: vec![0.0; 4 * 6 * 1536].into(),
+            data: PreparedImageData::Qwen35 {
+                grid: [1, 4, 6],
+                patches: vec![0.0; 4 * 6 * 1536].into(),
+            },
         }),
         Arc::new(PreparedImage {
             identity: [2; 32],
-            grid: [1, 4, 4],
-            patches: vec![0.0; 4 * 4 * 1536].into(),
+            data: PreparedImageData::Qwen35 {
+                grid: [1, 4, 4],
+                patches: vec![0.0; 4 * 4 * 1536].into(),
+            },
         }),
     ];
     let tokens = vec![
@@ -89,7 +93,7 @@ fn image_resolution_follows_the_checkpoint_pixel_budget() -> Result<()> {
     let mut encoded = std::io::Cursor::new(Vec::new());
     image::RgbImage::new(1024, 768).write_to(&mut encoded, image::ImageFormat::Png)?;
     let image = p.prepare(encoded.get_ref())?;
-    assert_eq!(image.grid, [1, 48, 64]);
+    assert_eq!(image.qwen35()?.0, [1, 48, 64]);
     assert_eq!(image.tokens(), 768);
     image.validate()?;
 
@@ -99,7 +103,7 @@ fn image_resolution_follows_the_checkpoint_pixel_budget() -> Result<()> {
     std::fs::write(path, serde_json::to_vec(&config)?)?;
     let limited = ImageProcessor::load(dir.path())?.unwrap();
     let image = limited.prepare(encoded.get_ref())?;
-    assert_eq!(image.grid, [1, 26, 36]);
+    assert_eq!(image.qwen35()?.0, [1, 26, 36]);
     assert_eq!(image.tokens(), 234);
     Ok(())
 }
@@ -108,11 +112,12 @@ fn image_resolution_follows_the_checkpoint_pixel_budget() -> Result<()> {
 fn jpeg_camera_orientation_precedes_resize_and_patchification() -> Result<()> {
     let (_dir, p) = processor()?;
     let image = p.prepare(include_bytes!("fixtures/vision/jpeg-orientation.jpg"))?;
-    assert!(image.grid[1] > image.grid[2]);
+    assert!(image.qwen35()?.0[1] > image.qwen35()?.0[2]);
+    let (_, patches) = image.qwen35()?;
     // EXIF=6 rotates the source's left red half to the top, blue to the bottom.
-    assert!(image.patches[0] > 0.9 && image.patches[1024] < -0.9);
-    let last = image.patches.len() - 1536;
-    assert!(image.patches[last] < -0.9 && image.patches[last + 1024] > 0.9);
+    assert!(patches[0] > 0.9 && patches[1024] < -0.9);
+    let last = patches.len() - 1536;
+    assert!(patches[last] < -0.9 && patches[last + 1024] > 0.9);
     Ok(())
 }
 
@@ -135,7 +140,7 @@ fn complete_png_processor_matches_pinned_pil_patch_hashes() -> Result<()> {
     ] {
         let image = p.prepare(bytes)?;
         let mut hash = Sha256::new();
-        for x in image.patches.iter() {
+        for x in image.qwen35()?.1 {
             hash.update(x.to_le_bytes());
         }
         assert_eq!(

@@ -5,51 +5,68 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Cursor, path::Path};
 
-use super::{ImageProcessor, MAX_IMAGE_BYTES, PreparedImage};
+use super::{ImageProcessor, MAX_IMAGE_BYTES, PreparedImage, PreparedImageData, ProcessorLayout};
 
 impl ImageProcessor {
     pub fn load(path: &Path) -> Result<Option<Self>> {
         let root: Value = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
-        if !matches!(root["model_type"].as_str(), Some("qwen3_5" | "qwen3_5_moe"))
+        let kind = root["model_type"].as_str();
+        if !matches!(kind, Some("qwen3_5" | "qwen3_5_moe" | "minicpmv4_7"))
             || root["vision_config"].is_null()
         {
             return Ok(None);
         }
         let p: Value =
             serde_json::from_slice(&std::fs::read(path.join("preprocessor_config.json"))?)?;
-        ensure!(
-            p["patch_size"] == 16 && p["merge_size"] == 2 && p["temporal_patch_size"] == 2,
-            "unsupported vision processor patch geometry"
-        );
-        let id = |key: &str| {
-            root[key]
+        let id = |key: &str| required_id(&root, key);
+        let (vision_start, vision_end, layout) = if kind == Some("minicpmv4_7") {
+            (
+                id("image_start_id")?,
+                id("image_end_id")?,
+                ProcessorLayout::MiniCpmV47(super::minicpmv47::Processor::load(path, &root, &p)?),
+            )
+        } else {
+            ensure!(
+                p["patch_size"] == 16 && p["merge_size"] == 2 && p["temporal_patch_size"] == 2,
+                "unsupported vision processor patch geometry"
+            );
+            let max_pixels = p["size"]["longest_edge"]
                 .as_u64()
-                .and_then(|x| u32::try_from(x).ok())
-                .with_context(|| format!("missing {key}"))
+                .context("missing image max pixels")? as usize;
+            let min_pixels = p["size"]["shortest_edge"]
+                .as_u64()
+                .context("missing image min pixels")? as usize;
+            ensure!(
+                min_pixels > 0 && min_pixels <= max_pixels,
+                "invalid image pixel budget"
+            );
+            (
+                id("vision_start_token_id")?,
+                id("vision_end_token_id")?,
+                ProcessorLayout::Qwen35 {
+                    min_pixels,
+                    max_pixels,
+                },
+            )
         };
-        let mean: [f32; 3] = serde_json::from_value(p["image_mean"].clone())?;
-        let std: [f32; 3] = serde_json::from_value(p["image_std"].clone())?;
+        let normalization = |key: &str| -> Result<[f32; 3]> {
+            if p[key].is_null() && kind == Some("minicpmv4_7") {
+                return Ok([0.5; 3]);
+            }
+            Ok(serde_json::from_value(p[key].clone())?)
+        };
+        let mean = normalization("image_mean")?;
+        let std = normalization("image_std")?;
         ensure!(
             mean.iter().all(|x| x.is_finite()) && std.iter().all(|x| x.is_finite() && *x > 0.0),
             "invalid image normalization"
         );
-        let max_pixels = p["size"]["longest_edge"]
-            .as_u64()
-            .context("missing image max pixels")? as usize;
-        let min_pixels = p["size"]["shortest_edge"]
-            .as_u64()
-            .context("missing image min pixels")? as usize;
-        ensure!(
-            min_pixels > 0 && min_pixels <= max_pixels,
-            "invalid image pixel budget"
-        );
         Ok(Some(Self {
             image_token: id("image_token_id")?,
-            vision_start: id("vision_start_token_id")?,
-            vision_end: id("vision_end_token_id")?,
+            vision_start,
+            vision_end,
             video_token: id("video_token_id")?,
-            min_pixels,
-            max_pixels,
+            layout,
             mean,
             std,
         }))
@@ -79,9 +96,18 @@ impl ImageProcessor {
         let mut decoded = DynamicImage::from_decoder(decoder).context("decode image")?;
         decoded.apply_orientation(orientation);
         let decoded = decoded.to_rgb8();
+        let ProcessorLayout::Qwen35 {
+            min_pixels,
+            max_pixels,
+        } = self.layout
+        else {
+            let ProcessorLayout::MiniCpmV47(ref p) = self.layout else {
+                unreachable!()
+            };
+            return p.prepare(decoded, self.mean, self.std);
+        };
         let (sw, sh) = decoded.dimensions();
-        let (height, width) =
-            smart_resize(sh as usize, sw as usize, self.min_pixels, self.max_pixels)?;
+        let (height, width) = smart_resize(sh as usize, sw as usize, min_pixels, max_pixels)?;
         let rgb = super::resize::bicubic(decoded, width as u32, height as u32);
         let (gh, gw) = (height / 16, width / 16);
         let mut patches = Vec::with_capacity(gh * gw * 1536);
@@ -119,10 +145,19 @@ impl ImageProcessor {
         hash.update(rgb.as_raw());
         Ok(PreparedImage {
             identity: hash.finalize().into(),
-            grid: [1, gh, gw],
-            patches: patches.into(),
+            data: PreparedImageData::Qwen35 {
+                grid: [1, gh, gw],
+                patches: patches.into(),
+            },
         })
     }
+}
+
+pub(super) fn required_id(config: &Value, key: &str) -> Result<u32> {
+    config[key]
+        .as_u64()
+        .and_then(|x| u32::try_from(x).ok())
+        .with_context(|| format!("missing {key}"))
 }
 
 fn smart_resize(h: usize, w: usize, min: usize, max: usize) -> Result<(usize, usize)> {

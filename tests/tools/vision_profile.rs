@@ -80,7 +80,7 @@ fn main() -> Result<()> {
         f.write_all(&x.to_le_bytes())?;
     }
     let report = serde_json::json!({
-        "image": args.image, "grid": image.grid, "visual_tokens": image.tokens(),
+        "image": args.image, "grid": image.qwen35()?.0, "visual_tokens": image.tokens(),
         "cold_ms": cold_ms, "warmup": args.warmup, "samples": samples,
         "cpu_mask": options.cpu_mask, "threads": options.threads,
         "npu_mask": options.npu_mask, "feature_cache_hits": encoder.hits,

@@ -259,33 +259,32 @@ impl<'a> Request<'a> {
 
     pub fn needs_vision(&self) -> Option<usize> {
         self.input
-            .images
+            .image_spans
             .iter()
-            .enumerate()
-            .find(|(i, s)| s.end() > self.position && self.encoded_images[*i].is_none())
-            .map(|(i, _)| i)
+            .find(|s| s.end() > self.position && self.encoded_images[s.image_index].is_none())
+            .map(|s| s.image_index)
     }
 
     pub fn embeddings(&self, rows: usize) -> Vec<EmbeddedSlice<'_>> {
         self.input
-            .images
+            .image_spans
             .iter()
-            .enumerate()
-            .filter_map(|(i, span)| {
+            .filter_map(|span| {
                 let first = self.position.max(span.start);
                 let last = (self.position + rows).min(span.end());
                 if first >= last {
                     return None;
                 }
-                let values = self.encoded_images[i]
+                let image = &self.input.images[span.image_index];
+                let values = self.encoded_images[span.image_index]
                     .as_ref()
                     .expect("planned image is encoded");
-                let h = values.len() / span.image.tokens();
-                let offset = first - span.start;
+                let h = values.len() / image.tokens();
+                let offset = span.feature_offset + first - span.start;
                 Some(EmbeddedSlice {
                     row_offset: first - self.position,
                     rows: last - first,
-                    image_id: span.image.identity,
+                    image_id: image.identity,
                     image_token_offset: offset,
                     values: &values[offset * h..(offset + last - first) * h],
                 })

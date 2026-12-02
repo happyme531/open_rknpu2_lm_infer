@@ -45,12 +45,26 @@ fn main() -> Result<()> {
         let processor =
             vision::ImageProcessor::load(&options.path)?.context("no image processor")?;
         let image = processor.prepare(&std::fs::read(image)?)?;
-        dump(args.output.join("patches.f32"), &image.patches)?;
+        let grids = match &image.data {
+            vision::PreparedImageData::Qwen35 { grid, patches } => {
+                dump(args.output.join("patches.f32"), patches)?;
+                serde_json::json!({"grid": grid})
+            }
+            vision::PreparedImageData::MiniCpmV47 {
+                crops, slice_grid, ..
+            } => {
+                for (i, crop) in crops.iter().enumerate() {
+                    dump(args.output.join(format!("crop-{i}.f32")), &crop.patches)?;
+                }
+                serde_json::json!({"grid_hw": crops.iter().map(|c| c.grid_hw).collect::<Vec<_>>(), "slice_grid": slice_grid})
+            }
+        };
+        let mut image_info = grids;
+        image_info["identity"] = serde_json::json!(image.identity);
+        image_info["visual_tokens"] = serde_json::json!(image.tokens());
         std::fs::write(
             args.output.join("image.json"),
-            serde_json::to_vec_pretty(
-                &serde_json::json!({"grid":image.grid,"identity":image.identity,"visual_tokens":image.tokens()}),
-            )?,
+            serde_json::to_vec_pretty(&image_info)?,
         )?;
         if !args.processor_only {
             let _lock = BoardLock::acquire()?;
@@ -128,10 +142,18 @@ fn main() -> Result<()> {
             },
             options.checkpoints.capacity > 0,
         )?;
+        let spans: Vec<_> = input.image_spans.iter().map(|s| {
+            let img = &input.images[s.image_index];
+            let mut value = serde_json::json!({"start":s.start,"tokens":s.tokens,"image_index":s.image_index,"feature_offset":s.feature_offset});
+            if let Ok((grid, _)) = img.qwen35() {
+                value["grid"] = serde_json::json!(grid);
+            }
+            value
+        }).collect();
         std::fs::write(
             args.output.join("input.json"),
             serde_json::to_vec_pretty(
-                &serde_json::json!({"tokens":input.tokens,"positions":input.positions,"next_position":input.next_position,"images":input.images.iter().map(|s|serde_json::json!({"start":s.start,"grid":s.image.grid,"tokens":s.image.tokens()})).collect::<Vec<_>>()}),
+                &serde_json::json!({"tokens":input.tokens,"positions":input.positions,"next_position":input.next_position,"images":spans,"user_starts":input.user_starts}),
             )?,
         )?;
         if args.processor_only {

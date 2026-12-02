@@ -408,7 +408,7 @@ impl<'a> Scheduler<'a> {
             let start = Instant::now();
             let result = self
                 .model
-                .encode_image(&r.input.images[i].image, r.outbox.cancel_flag());
+                .encode_image(&r.input.images[i], r.outbox.cancel_flag());
             let ms = start.elapsed().as_secs_f64() * 1000.;
             self.metrics.vision_ms += ms;
             r.vision_ms += ms;

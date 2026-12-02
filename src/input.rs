@@ -1,18 +1,21 @@
 //! Prepared multimodal input. KV rows, RoPE coordinates and image identities
 //! are distinct; NPU batch padding is never represented here.
-use crate::vision::{ImageProcessor, MAX_IMAGES, PreparedImage};
+use crate::vision::{ImageProcessor, MAX_IMAGES, PreparedImage, ProcessorLayout};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
-pub struct ImageSpan {
+pub struct VisualSpan {
     pub start: usize,
-    pub image: Arc<PreparedImage>,
+    pub image_index: usize,
+    pub feature_offset: usize,
+    pub tokens: usize,
 }
-impl ImageSpan {
+
+impl VisualSpan {
     pub fn end(&self) -> usize {
-        self.start + self.image.tokens()
+        self.start + self.tokens
     }
 }
 
@@ -20,7 +23,8 @@ impl ImageSpan {
 pub struct PreparedInput {
     pub tokens: Vec<u32>,
     pub positions: Vec<[usize; 3]>,
-    pub images: Vec<ImageSpan>,
+    pub images: Vec<Arc<PreparedImage>>,
+    pub image_spans: Vec<VisualSpan>,
     pub next_position: usize,
     /// User message delimiters, in expanded KV rows.
     pub user_starts: Vec<usize>,
@@ -39,6 +43,7 @@ impl PreparedInput {
             tokens,
             positions,
             images: vec![],
+            image_spans: vec![],
             next_position,
             user_starts: Vec::new(),
         }
@@ -48,63 +53,88 @@ impl PreparedInput {
         images: Vec<Arc<PreparedImage>>,
         processor: &ImageProcessor,
     ) -> Result<Self> {
+        Self::expand_with_user_starts(tokens, images, processor, &[])
+    }
+
+    pub fn expand_with_user_starts(
+        tokens: Vec<u32>,
+        images: Vec<Arc<PreparedImage>>,
+        processor: &ImageProcessor,
+        user_starts: &[usize],
+    ) -> Result<Self> {
+        ensure!(images.len() <= MAX_IMAGES, "too many prepared images");
         let mut result = Self::text(Vec::new());
-        let mut images = images.into_iter();
+        let mut images = images.into_iter().enumerate();
+        let mut boundaries = user_starts.iter().copied().peekable();
         let mut pos = 0;
         for (i, &token) in tokens.iter().enumerate() {
+            while boundaries.next_if_eq(&i).is_some() {
+                result.user_starts.push(result.tokens.len());
+            }
             ensure!(
                 token != processor.video_token,
                 "video inputs are unsupported"
             );
-            if token == processor.image_token {
-                ensure!(
-                    i > 0
-                        && tokens[i - 1] == processor.vision_start
-                        && tokens.get(i + 1) == Some(&processor.vision_end),
-                    "invalid image placeholder; use image content parts"
-                );
-                let image = images
-                    .next()
-                    .context("image placeholder has no image content")?;
-                image.validate()?;
-                let (h, w) = (image.grid[1] / 2, image.grid[2] / 2);
-                let start = result.tokens.len();
-                for y in 0..h {
-                    for x in 0..w {
-                        result.tokens.push(token);
-                        result.positions.push([pos, pos + y, pos + x]);
-                    }
-                }
-                result.images.push(ImageSpan { start, image });
-                pos += h.max(w);
-            } else {
+            if token != processor.image_token {
                 result.tokens.push(token);
                 result.positions.push([pos; 3]);
                 pos += 1;
+                continue;
             }
+            let (local_id, image) = images
+                .next()
+                .context("image placeholder has no image content")?;
+            image.validate()?;
+            let image_index = result
+                .images
+                .iter()
+                .position(|other| other.identity == image.identity)
+                .unwrap_or_else(|| {
+                    let index = result.images.len();
+                    result.images.push(image.clone());
+                    index
+                });
+            if let ProcessorLayout::MiniCpmV47(p) = &processor.layout {
+                p.expand_image(&mut result, processor, local_id, image_index)?;
+                continue;
+            }
+            ensure!(
+                i > 0
+                    && tokens[i - 1] == processor.vision_start
+                    && tokens.get(i + 1) == Some(&processor.vision_end),
+                "invalid image placeholder; use image content parts"
+            );
+            let ([_, h, w], _) = image.qwen35()?;
+            let (h, w) = (h / 2, w / 2);
+            result.image_spans.push(VisualSpan {
+                start: result.tokens.len(),
+                image_index,
+                feature_offset: 0,
+                tokens: h * w,
+            });
+            for y in 0..h {
+                for x in 0..w {
+                    result.tokens.push(token);
+                    result.positions.push([pos, pos + y, pos + x]);
+                }
+            }
+            pos += h.max(w);
+        }
+        while boundaries.next_if_eq(&tokens.len()).is_some() {
+            result.user_starts.push(result.tokens.len());
         }
         ensure!(
             images.next().is_none(),
             "chat template did not render every image"
         );
-        result.next_position = pos;
+        if let ProcessorLayout::MiniCpmV47(p) = &processor.layout {
+            p.canvas_positions(&mut result, processor);
+        } else {
+            result.next_position = pos;
+        }
         Ok(result)
     }
-    pub fn set_user_starts(&mut self, raw_positions: &[usize]) {
-        self.user_starts = raw_positions
-            .iter()
-            .map(|&position| {
-                let mut extra = 0;
-                for span in &self.images {
-                    if span.start - extra >= position {
-                        break;
-                    }
-                    extra += span.image.tokens() - 1;
-                }
-                position + extra
-            })
-            .collect();
-    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.tokens.len() == self.positions.len(),
@@ -119,12 +149,25 @@ impl PreparedInput {
             "invalid prepared RoPE coordinates"
         );
         let mut end = 0;
-        for span in &self.images {
-            span.image.validate()?;
+        for image in &self.images {
+            image.validate()?;
+        }
+        for span in &self.image_spans {
+            let image = self
+                .images
+                .get(span.image_index)
+                .context("unknown image span index")?;
             ensure!(
-                span.start >= end
-                    && span.start <= self.tokens.len()
-                    && span.image.tokens() <= self.tokens.len() - span.start,
+                span.tokens > 0
+                    && span.start >= end
+                    && span
+                        .start
+                        .checked_add(span.tokens)
+                        .is_some_and(|end| end <= self.tokens.len())
+                    && span
+                        .feature_offset
+                        .checked_add(span.tokens)
+                        .is_some_and(|end| end <= image.tokens()),
                 "overlapping or out-of-range image span"
             );
             end = span.end();
@@ -133,10 +176,15 @@ impl PreparedInput {
     }
     pub(crate) fn row(&self, index: usize) -> RowIdentity {
         let image = self
-            .images
+            .image_spans
             .iter()
-            .find(|s| index >= s.start && index < s.end())
-            .map(|s| (s.image.identity, index - s.start));
+            .find(|s| (s.start..s.end()).contains(&index))
+            .map(|s| {
+                (
+                    self.images[s.image_index].identity,
+                    s.feature_offset + index - s.start,
+                )
+            });
         RowIdentity {
             token: self.tokens[index],
             position: self.positions[index],

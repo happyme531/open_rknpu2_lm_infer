@@ -18,13 +18,11 @@ mod input {
                 user_starts: Vec::new(),
             }
         }
-        pub fn set_user_starts(&mut self, positions: &[usize]) {
-            self.user_starts = positions.to_vec();
-        }
-        pub fn expand(
+        pub fn expand_with_user_starts(
             _: Vec<u32>,
             _: Vec<()>,
             _: &crate::vision::ImageProcessor,
+            _: &[usize],
         ) -> anyhow::Result<Self> {
             anyhow::bail!("images unavailable in API mock")
         }

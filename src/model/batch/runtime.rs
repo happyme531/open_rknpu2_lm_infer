@@ -838,13 +838,20 @@ mod tests {
         let mut model = TestModel::new();
         let mut prompt = PreparedInput::text(vec![1; 6]);
         prompt.positions[2] = [1, 2, 1];
-        prompt.images.push(crate::input::ImageSpan {
-            start: 1,
-            image: Arc::new(PreparedImage {
+        prompt
+            .images
+            .push(std::sync::Arc::new(crate::vision::PreparedImage {
                 identity: [7; 32],
-                grid: [1, 4, 4],
-                patches: vec![0.; 16 * 1536].into(),
-            }),
+                data: crate::vision::PreparedImageData::Qwen35 {
+                    grid: [1, 4, 4],
+                    patches: vec![0.; 16 * 1536].into(),
+                },
+            }));
+        prompt.image_spans.push(crate::input::VisualSpan {
+            start: 1,
+            image_index: 0,
+            feature_offset: 0,
+            tokens: 4,
         });
         let input = model.prepare_admission(&prompt, true);
         let seq = model.admit(&input)?.unwrap().seq;

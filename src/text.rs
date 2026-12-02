@@ -455,13 +455,18 @@ impl TextCodec {
                 }
             }
         }
-        let mut input = if let Some(processor) = &self.images {
-            crate::input::PreparedInput::expand(tokens, images, processor)
+        if let Some(processor) = &self.images {
+            crate::input::PreparedInput::expand_with_user_starts(
+                tokens,
+                images,
+                processor,
+                &user_starts,
+            )
         } else {
-            Ok(crate::input::PreparedInput::text(tokens))
-        }?;
-        input.set_user_starts(&user_starts);
-        Ok(input)
+            let mut input = crate::input::PreparedInput::text(tokens);
+            input.user_starts = user_starts;
+            Ok(input)
+        }
     }
 
     pub fn decode(&self, tokens: &[u32], skip_special_tokens: bool) -> Result<String> {

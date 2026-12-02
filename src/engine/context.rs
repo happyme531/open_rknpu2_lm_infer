@@ -83,20 +83,27 @@ mod tests {
         input.positions[1] = [9; 3];
         assert_eq!(cache.reusable(&input, 3), 1);
         input.positions[1] = [1; 3];
-        input.images.push(crate::input::ImageSpan {
-            start: 1,
-            image: std::sync::Arc::new(crate::vision::PreparedImage {
+        input
+            .images
+            .push(std::sync::Arc::new(crate::vision::PreparedImage {
                 identity: [1; 32],
-                grid: [1, 2, 2],
-                patches: vec![0.0; 4 * 1536].into(),
-            }),
+                data: crate::vision::PreparedImageData::Qwen35 {
+                    grid: [1, 2, 2],
+                    patches: vec![0.0; 4 * 1536].into(),
+                },
+            }));
+        input.image_spans.push(crate::input::VisualSpan {
+            start: 1,
+            image_index: 0,
+            feature_offset: 0,
+            tokens: 1,
         });
         cache.clear();
         cache.extend_input(&input, 0);
         let mut other = input.clone();
-        other.images[0].image = std::sync::Arc::new(crate::vision::PreparedImage {
+        other.images[0] = std::sync::Arc::new(crate::vision::PreparedImage {
             identity: [2; 32],
-            ..(*input.images[0].image).clone()
+            ..(*input.images[0]).clone()
         });
         assert_eq!(cache.reusable(&other, 4), 1);
     }

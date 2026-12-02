@@ -105,7 +105,8 @@ fn paired_prefill_preserves_recurrence_features_and_decode() -> Result<()> {
     }
     let positions: Vec<_> = (0..257).map(|p| [p, p / 2, p / 3]).collect();
     let h = model.weights.config.hidden_size;
-    let features = [(120, std::sync::Arc::<[f32]>::from(vec![0.125; 16 * h]))];
+    let visual = vec![0.125; 16 * h];
+    let features = [(120, visual.as_slice())];
     let mut expected = Vec::new();
     for lanes in [1, 2] {
         model.reset()?;
