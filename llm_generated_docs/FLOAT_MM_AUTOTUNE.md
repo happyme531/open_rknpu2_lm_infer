@@ -12,11 +12,11 @@ FP16 搜索9种完整 A/D 配方：normal/normal、normal/native、native/normal
 
 host 物理 M 搜索实际逻辑 M 及16/32/64/96/128/192/256/384/512/768/1024中小于 M 且不小于 `max(16,M/8)` 的值；N tile 搜索0/128/256/512/1024/2048/4096及按允许核数平分的32对齐值。另细搜硬件 task M 上限0/8/16/32/64/96/128/192/256，以及按允许核数的一至四倍分组均分物理 M 得到的候选，0表示按 CBUF 推导；这与 host 物理 M 分块是两个参数。panel task 保持8/16行对齐，并受对应 CBUF 和 stride 范围约束。当前 panel8 A 的 K≤1024、panel16 A 的 K≤2048；normal A + panel8 D 可用于 CBUF 能容纳完整 panel 的更大 K。
 
-粗搜保留默认基线、所有合法的完整 K 候选和估算访存量最低的两个 split-K 分区。粗搜、细测均执行完整调用和数值检查。精简候选没有通过数值检查时重试完整搜索，缓存校验继续使用完整合法集合。
+粗搜保留默认基线、所有合法的完整 K 候选和估算访存量最低的两个 split-K 分区。粗搜、细测均执行完整调用和数值检查。若入选分区均未产生通过数值检查的策略，继续测量余下分区，复用同一批输入、参考输出和已打包权重。缓存校验使用完整合法集合。
 
 每种布局与 K 分区的优胜配置再用用户指定的 warmup/loops/repeats 细测 task M 及两种 host IO：分阶段转换、转换与 device pack/输出收集+bias 融合。融合 IO 当前用于完整 K 路径。最终 fastest/stable 来自细测。只去重相同 cap 值，不再因 task 数量相同而删除候选：160+96与128+128同为两个 task，但负载平衡不同。普通 FP16 的正式细测包含 M128 native/native、默认 task M、分阶段 IO 基线。K 大于 5120 时基线用 Ktile4096，N 大于 8192 时用 Ntile4096。尾部补零并返回紧凑逻辑输出；NPU mask、CPU affinity 和线程数固定。
 
-BF16 保留原有 normal/native A/D、N tile 与 M32/64/128/256/512 搜索和缓存 revision1。按用户要求，本轮不运行 BF16 CPU 数值计算。FP16 使用 revision7；当前库只读取当前格式，不再保留实验 revision2–6 的兼容分支。清理前已将本机验证通过、数学路径兼容的旧策略一次性转存为当前格式。其他机器的旧缓存按 miss 处理，可用显式调优重建；普通推理只读缓存，不迁移、不搜索、不写入。
+BF16 使用 revision 1，普通 FP16 使用 revision 7。融合 GELU 使用 revision 2，对每个合法的 A 布局及 M/N 分块组合执行完整的 warmup、loops 和 repeats。RKMM2 将 activation 写入策略记录，加载时与请求核对。RKMM1 的普通 MM 记录继续可读，旧 GELU 策略在显式调优时重建。
 
 每次排名测量所选 host 类型的完整逻辑调用：HOST_F32 包含 FP32→目标精度及 FP32 widening；HOST_STORAGE 直接读写目标精度。两者均包含尾块填充、pack A、cache sync、submit/wait、unpack和可选bias。workspace 创建和权重打包上传单独计时。搜索返回最快及低抖动两个策略；普通调用不分配缓冲、不读环境、不搜索策略。按用户要求，已删除正常 MM 执行中的逐元素 Inf/NaN 扫描；显式调优器仍在计时之外用独立 oracle 检验输出。
 
