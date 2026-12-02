@@ -192,3 +192,75 @@ fn vision_math_matches_pinned_transformers() -> Result<()> {
     compare(&q, &values("rope_output"));
     Ok(())
 }
+
+#[test]
+fn minicpmv47_matches_pinned_pil_and_canvas_reference() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/minicpmv47/vision/golden.json"))?;
+    let dir = tempfile::tempdir()?;
+    let mut config: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/minicpmv47/config.json"))?;
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        include_bytes!("fixtures/minicpmv47/vision/tokenizer.json"),
+    )?;
+    std::fs::write(dir.path().join("tokenizer_config.json"), b"{}")?;
+    for case in manifest["cases"].as_array().unwrap() {
+        config["downsample_mode"] = case["mode"].clone();
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config)?)?;
+        std::fs::write(
+            dir.path().join("preprocessor_config.json"),
+            serde_json::to_vec(&json!({"use_image_id": case["use_image_id"]}))?,
+        )?;
+        let processor = ImageProcessor::load(dir.path())?.unwrap();
+        let dims: Vec<[u32; 2]> = serde_json::from_value(case["dims"].clone())?;
+        let mut images = Vec::new();
+        let mut grids = Vec::new();
+        let mut hashes = Vec::new();
+        for [width, height] in dims {
+            let rgb = image::RgbImage::from_fn(width, height, |x, y| {
+                image::Rgb([(3 * x + y) as u8, (x + 5 * y) as u8, ((x ^ y) * 7) as u8])
+            });
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            rgb.write_to(&mut encoded, image::ImageFormat::Png)?;
+            let prepared = processor.prepare(encoded.get_ref())?;
+            prepared.validate()?;
+            let PreparedImageData::MiniCpmV47 { crops, .. } = &prepared.data else {
+                panic!("expected MiniCPM-V crops");
+            };
+            for crop in crops {
+                grids.push(crop.grid_hw);
+                let mut hash = Sha256::new();
+                for x in crop.patches.iter() {
+                    hash.update(x.to_le_bytes());
+                }
+                hashes.push(format!("{:x}", hash.finalize()));
+            }
+            images.push(Arc::new(prepared));
+        }
+        assert_eq!(json!(grids), case["grid_hw"]);
+        assert_eq!(json!(hashes), case["patch_hashes"]);
+        let user = 1 + images.len();
+        let raw = [42]
+            .into_iter()
+            .chain(std::iter::repeat_n(processor.image_token, images.len()))
+            .chain([43, 44])
+            .collect();
+        let input = PreparedInput::expand_with_user_starts(raw, images, &processor, &[user])?;
+        input.validate()?;
+        assert_eq!(json!(input.tokens), case["tokens"]);
+        let positions: Vec<[usize; 3]> = serde_json::from_value(case["positions"].clone())?;
+        for (i, (actual, expected)) in input.positions.iter().zip(positions).enumerate() {
+            assert_eq!(
+                *actual, expected,
+                "Canvas position at row {i} for {}",
+                case["dims"]
+            );
+        }
+        assert_eq!(json!(input.next_position), case["next_position"]);
+        assert_eq!(json!(input.user_starts[0]), case["user_start"]);
+        assert!(PreparedInput::expand(vec![processor.video_token], vec![], &processor).is_err());
+    }
+    Ok(())
+}

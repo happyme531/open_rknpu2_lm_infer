@@ -66,7 +66,7 @@ const FAMILIES: &[Family] = &[
         name: "minicpmv47",
         model_types: &["minicpmv4_7"],
         load: qwen35,
-        vision_shapes: None,
+        vision_shapes: Some(super::qwen35::vision::minicpmv47_shapes),
     },
     #[cfg(feature = "model-ling3tiny")]
     Family {

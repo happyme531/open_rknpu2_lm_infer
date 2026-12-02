@@ -40,8 +40,12 @@ impl StageTimer {
         self.last.map(|_| self.totals)
     }
 }
+enum VisionWeights {
+    Qwen35(Box<Weights>),
+    MiniCpmV47(Box<minicpmv47::Weights>),
+}
 pub struct Encoder {
-    weights: Weights,
+    weights: VisionWeights,
     dtype: VisionDtype,
     cache: VecDeque<([u8; 32], Features)>,
     bytes: usize,
@@ -61,8 +65,17 @@ impl Encoder {
         domain: u32,
         cancel: Option<&AtomicBool>,
     ) -> Result<Self> {
+        let root: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(options.path.join("config.json"))?)?;
+        let weights = if root["model_type"] == "minicpmv4_7" {
+            VisionWeights::MiniCpmV47(Box::new(minicpmv47::Weights::load(
+                &root, options, store, domain, cancel,
+            )?))
+        } else {
+            VisionWeights::Qwen35(Box::new(super::load::load(options, store, domain, cancel)?))
+        };
         Ok(Self {
-            weights: super::load::load(options, store, domain, cancel)?,
+            weights,
             dtype: options.vision_dtype,
             cache: VecDeque::new(),
             bytes: 0,
@@ -113,74 +126,12 @@ impl Encoder {
         }
         let start = Instant::now();
         let mut stages = StageTimer::new(self.profile_ms.is_some());
-        let w = &self.weights;
-        let c = &w.config;
-        let (grid, patches) = image.qwen35()?;
-        let rows = grid[1] * grid[2];
-        let h = c.hidden;
-        let mut attention = w.backend.full_attention(c.heads, h / c.heads, rows)?;
-        let mut hidden = vec![T::default(); rows * h];
-        let mut normalized = hidden.clone();
-        let mut qkv = vec![T::default(); rows * 3 * h];
-        let mut q = hidden.clone();
-        let mut k = hidden.clone();
-        let mut v = hidden.clone();
-        let mut attended = hidden.clone();
-        let mut projected = hidden.clone();
-        let mut ff = vec![T::default(); rows * c.intermediate];
-        let positions = math::patch_positions(grid[1], grid[2]);
-        stages.mark("allocation");
-        let rotary = T::prepare_rotary(c.heads, h / c.heads, &positions)?;
-        stages.mark("rope_prepare");
-        T::linear(&w.patch, &T::input(patches), &mut hidden, rows)?;
-        stages.mark("patch_linear");
-        T::position(&mut hidden, &w.position, h, c.side, grid[1], grid[2])?;
-        T::trace(&self.trace, -1, "vision_patch_position", &hidden)?;
-        stages.mark("position");
-        for (index, block) in w.blocks.iter().enumerate() {
-            ensure!(!cancel.load(Ordering::Relaxed), "generation cancelled");
-            T::norm(&block.norm1, pool, &hidden, &mut normalized)?;
-            stages.mark("norm1");
-            T::linear(&block.qkv, &normalized, &mut qkv, rows)?;
-            stages.mark("qkv_linear");
-            for r in 0..rows {
-                q[r * h..(r + 1) * h].copy_from_slice(&qkv[r * 3 * h..r * 3 * h + h]);
-                k[r * h..(r + 1) * h].copy_from_slice(&qkv[r * 3 * h + h..r * 3 * h + 2 * h]);
-                v[r * h..(r + 1) * h].copy_from_slice(&qkv[r * 3 * h + 2 * h..(r + 1) * 3 * h]);
+        let features = match &self.weights {
+            VisionWeights::Qwen35(w) => {
+                Self::encode_qwen35::<T>(w, image, pool, cancel, &self.trace, &mut stages)?
             }
-            T::rotary(&rotary, pool, &mut q)?;
-            T::rotary(&rotary, pool, &mut k)?;
-            stages.mark("qkv_split_rope");
-            T::attention(&mut attention, &q, &k, &v, &mut attended, rows)?;
-            stages.mark("attention");
-            T::linear(&block.proj, &attended, &mut projected, rows)?;
-            stages.mark("attention_output_linear");
-            T::add(pool, &mut hidden, &projected)?;
-            stages.mark("residual1");
-            T::norm(&block.norm2, pool, &hidden, &mut normalized)?;
-            stages.mark("norm2");
-            T::linear_gelu(&block.fc1, pool, &normalized, &mut ff, rows)?;
-            stages.mark("mlp_up_gelu");
-            T::linear(&block.fc2, &ff, &mut projected, rows)?;
-            stages.mark("mlp_down_linear");
-            T::add(pool, &mut hidden, &projected)?;
-            T::trace(&self.trace, index as i32, "vision_hidden", &hidden)?;
-            stages.mark("residual2_trace");
-        }
-        drop(attention);
-        ensure!(!cancel.load(Ordering::Relaxed), "generation cancelled");
-        T::norm(&w.merger.norm, pool, &hidden, &mut normalized)?;
-        stages.mark("merger_norm");
-        let merged = rows / 4;
-        let mut temp = vec![T::default(); rows * h];
-        stages.mark("merger_allocation");
-        T::linear(&w.merger.fc1, &normalized, &mut temp, merged)?;
-        stages.mark("merger_fc1");
-        T::merger_gelu(pool, &mut temp);
-        stages.mark("merger_gelu");
-        let mut features = vec![T::default(); merged * c.out];
-        T::linear(&w.merger.fc2, &temp, &mut features, merged)?;
-        stages.mark("merger_fc2");
+            VisionWeights::MiniCpmV47(w) => w.encode::<T>(image, pool, cancel, &self.trace)?,
+        };
         // The language-model embedding interface consumes FP32 features.
         let features = T::output(features);
         stages.mark("features_widen");
@@ -205,6 +156,91 @@ impl Encoder {
         self.elapsed_ms += start.elapsed().as_secs_f64() * 1000.0;
         Ok(features)
     }
+    fn encode_qwen35<T: Element>(
+        w: &Weights,
+        image: &PreparedImage,
+        pool: &ThreadPool,
+        cancel: &AtomicBool,
+        trace: &crate::model::trace::Trace,
+        stages: &mut StageTimer,
+    ) -> Result<Vec<T>> {
+        let c = &w.config;
+        let (grid, patches) = image.qwen35()?;
+        let rows = grid[1] * grid[2];
+        let h = c.hidden;
+        let mut attention = w.backend.full_attention(c.heads, h / c.heads, rows)?;
+        let mut hidden = vec![T::default(); rows * h];
+        let mut normalized = hidden.clone();
+        let mut qkv = vec![T::default(); rows * 3 * h];
+        let mut q = hidden.clone();
+        let mut k = hidden.clone();
+        let mut v = hidden.clone();
+        let mut attended = hidden.clone();
+        let mut projected = hidden.clone();
+        let mut ff = vec![T::default(); rows * c.intermediate];
+        let positions = math::patch_positions(grid[1], grid[2]);
+        stages.mark("allocation");
+        let rotary = T::prepare_rotary(c.heads, h / c.heads, &positions)?;
+        stages.mark("rope_prepare");
+        T::linear(&w.patch, &T::input(patches), &mut hidden, rows)?;
+        stages.mark("patch_linear");
+        T::position(&mut hidden, &w.position, h, c.side, grid[1], grid[2])?;
+        T::trace(trace, -1, "vision_patch_position", &hidden)?;
+        stages.mark("position");
+        for (index, block) in w.blocks.iter().enumerate() {
+            ensure!(!cancel.load(Ordering::Relaxed), "generation cancelled");
+            T::norm(&block.norm1, pool, &hidden, &mut normalized)?;
+            stages.mark("norm1");
+            T::linear(&block.qkv, &normalized, &mut qkv, rows)?;
+            stages.mark("qkv_linear");
+            for r in 0..rows {
+                q[r * h..(r + 1) * h].copy_from_slice(&qkv[r * 3 * h..r * 3 * h + h]);
+                k[r * h..(r + 1) * h].copy_from_slice(&qkv[r * 3 * h + h..r * 3 * h + 2 * h]);
+                v[r * h..(r + 1) * h].copy_from_slice(&qkv[r * 3 * h + 2 * h..(r + 1) * 3 * h]);
+            }
+            T::rotary(&rotary, pool, &mut q)?;
+            T::rotary(&rotary, pool, &mut k)?;
+            stages.mark("qkv_split_rope");
+            T::attention(&mut attention, &q, &k, &v, &mut attended, rows)?;
+            stages.mark("attention");
+            T::linear(&block.proj, &attended, &mut projected, rows)?;
+            stages.mark("attention_output_linear");
+            T::add(pool, &mut hidden, &projected)?;
+            stages.mark("residual1");
+            T::norm(&block.norm2, pool, &hidden, &mut normalized)?;
+            stages.mark("norm2");
+            T::linear(&block.fc1, &normalized, &mut ff, rows)?;
+            stages.mark("mlp_up_gelu");
+            T::linear(&block.fc2, &ff, &mut projected, rows)?;
+            stages.mark("mlp_down_linear");
+            T::add(pool, &mut hidden, &projected)?;
+            T::trace(trace, index as i32, "vision_hidden", &hidden)?;
+            stages.mark("residual2_trace");
+        }
+        drop(attention);
+        ensure!(!cancel.load(Ordering::Relaxed), "generation cancelled");
+        T::norm(&w.merger.norm, pool, &hidden, &mut normalized)?;
+        stages.mark("merger_norm");
+        let merged = rows / 4;
+        let mut temp = vec![T::default(); rows * h];
+        stages.mark("merger_allocation");
+        T::linear(&w.merger.fc1, &normalized, &mut temp, merged)?;
+        stages.mark("merger_fc1");
+        T::merger_gelu(pool, &mut temp);
+        stages.mark("merger_gelu");
+        let mut features = vec![T::default(); merged * c.out];
+        T::linear(&w.merger.fc2, &temp, &mut features, merged)?;
+        stages.mark("merger_fc2");
+        Ok(features)
+    }
+
+    pub(in crate::model) fn device(&self) -> &Backend {
+        match &self.weights {
+            VisionWeights::Qwen35(w) => &w.backend,
+            VisionWeights::MiniCpmV47(w) => &w.backend,
+        }
+    }
+
     pub fn cache_bytes(&self) -> usize {
         self.bytes
     }

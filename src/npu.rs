@@ -30,7 +30,7 @@ pub(crate) use attention::{AttentionPage, PageSealNoMemory};
 mod gated_delta;
 pub use gated_delta::GatedDelta;
 mod floating;
-pub use floating::{FloatBackend, FloatLinear};
+pub use floating::{Activation, FloatBackend, FloatLinear};
 #[allow(
     dead_code,
     reason = "Execution lanes remain available in every model build."
@@ -199,7 +199,7 @@ fn check(rc: i32, name: &str) -> Result<()> {
     if rc != 0 {
         let detail = unsafe { CStr::from_ptr(rk_npu_strerror(rc)) }.to_string_lossy();
         let message = format!("{name}: {detail} ({rc})");
-        if matches!(rc, RK_NPU_ERR_OPEN | RK_NPU_ERR_IOCTL | RK_NPU_ERR_SUBMIT) {
+        if matches!(rc, RK_NPU_ERR_OPEN | RK_NPU_ERR_SUBMIT) {
             return Err(DeviceFailure(message).into());
         }
         bail!(message);

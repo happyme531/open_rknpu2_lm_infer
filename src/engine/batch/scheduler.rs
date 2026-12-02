@@ -415,6 +415,7 @@ impl<'a> Scheduler<'a> {
             match result {
                 Ok(features) => r.encoded_images[i] = Some(features),
                 Err(error) if error.is::<crate::npu::DeviceFailure>() => return Err(error),
+                Err(_) if r.outbox.cancelled() => (),
                 Err(error) => self.retire(
                     slot,
                     Some(format!("image encoding failed: {error:#}")),

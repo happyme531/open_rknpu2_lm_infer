@@ -109,6 +109,12 @@ impl BatchBackend for Qwen35 {
             self.sequences.reset_stats(),
             &self.backends,
         );
+        stats["vision"] = serde_json::json!({
+            "enabled": self.supports_vision,
+            "iommu_live_bytes": self.vision.as_ref().map(|v| v.device().domain_live_bytes()),
+            "encoder_calls": self.vision.as_ref().map_or(0, |v| v.calls),
+            "cache_hits": self.vision.as_ref().map_or(0, |v| v.hits),
+        });
         stats["gdn_workspace"] = self.work.recurrent.backend_stats();
         stats["cpu_scratch_bytes"] =
             serde_json::json!(self.work.allocated_bytes() + self.logits.capacity() * 4);

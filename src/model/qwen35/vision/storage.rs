@@ -10,8 +10,10 @@ use anyhow::{Result, ensure};
 use rayon::ThreadPool;
 use std::borrow::Cow;
 
-pub(super) trait Element: Copy + Default {
+pub(super) trait Element: Copy + Default + Send + Sync {
     type Rotary;
+    fn from_f32(value: f32) -> Self;
+    fn to_f32(self) -> f32;
     fn input(values: &[f32]) -> Cow<'_, [Self]>;
     fn output(values: Vec<Self>) -> Vec<f32>;
     fn linear(layer: &FloatLinear, input: &[Self], output: &mut [Self], rows: usize) -> Result<()>;
@@ -40,19 +42,18 @@ pub(super) trait Element: Copy + Default {
     fn prepare_rotary(heads: usize, dim: usize, positions: &[[usize; 2]]) -> Result<Self::Rotary>;
     fn rotary(rotary: &Self::Rotary, pool: &ThreadPool, values: &mut [Self]) -> Result<()>;
     fn add(pool: &ThreadPool, hidden: &mut [Self], projected: &[Self]) -> Result<()>;
-    fn linear_gelu(
-        layer: &FloatLinear,
-        pool: &ThreadPool,
-        input: &[Self],
-        output: &mut [Self],
-        rows: usize,
-    ) -> Result<()>;
     fn merger_gelu(pool: &ThreadPool, values: &mut [Self]);
     fn trace(trace: &Trace, layer: i32, name: &str, values: &[Self]) -> Result<()>;
 }
 
 impl Element for u16 {
     type Rotary = vision_half::Rotary;
+    fn from_f32(value: f32) -> Self {
+        half::f16::from_f32(value).to_bits()
+    }
+    fn to_f32(self) -> f32 {
+        half::f16::from_bits(self).to_f32()
+    }
     fn input(values: &[f32]) -> Cow<'_, [Self]> {
         Cow::Owned(vision_half::narrow(values))
     }
@@ -99,15 +100,6 @@ impl Element for u16 {
     fn add(pool: &ThreadPool, hidden: &mut [Self], projected: &[Self]) -> Result<()> {
         vision_half::add(pool, hidden, projected)
     }
-    fn linear_gelu(
-        layer: &FloatLinear,
-        pool: &ThreadPool,
-        input: &[Self],
-        output: &mut [Self],
-        rows: usize,
-    ) -> Result<()> {
-        layer.run_half_gelu(pool, input, output, rows)
-    }
     fn merger_gelu(pool: &ThreadPool, values: &mut [Self]) {
         vision_half::gelu(pool, values);
     }
@@ -123,6 +115,12 @@ pub(super) struct FloatRotary {
 }
 impl Element for f32 {
     type Rotary = FloatRotary;
+    fn from_f32(value: f32) -> Self {
+        value
+    }
+    fn to_f32(self) -> f32 {
+        self
+    }
     fn input(values: &[f32]) -> Cow<'_, [Self]> {
         Cow::Borrowed(values)
     }
@@ -179,15 +177,6 @@ impl Element for f32 {
             *x += y;
         }
         Ok(())
-    }
-    fn linear_gelu(
-        layer: &FloatLinear,
-        pool: &ThreadPool,
-        input: &[Self],
-        output: &mut [Self],
-        rows: usize,
-    ) -> Result<()> {
-        layer.run_gelu(pool, input, output, rows)
     }
     fn merger_gelu(pool: &ThreadPool, values: &mut [Self]) {
         gelu::apply(pool, values);

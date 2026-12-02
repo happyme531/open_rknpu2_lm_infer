@@ -17,10 +17,32 @@ impl Qwen35 {
         image: &crate::vision::PreparedImage,
         cancel: &AtomicBool,
     ) -> Result<std::sync::Arc<[f32]>> {
+        ensure!(
+            self.supports_vision,
+            "this checkpoint does not contain a supported image encoder"
+        );
         if self.vision.is_none() {
             let domain = 14u32
                 .checked_sub(self.backends.len() as u32)
                 .context("no free IOMMU domain for vision")?;
+            ensure!(
+                !self
+                    .backends
+                    .iter()
+                    .chain(self.weights.head.backend())
+                    .any(|b| b.domain_id() == domain)
+                    && (self.weights.paging.is_none()
+                        || domain != crate::model::experts::paged::COLD_DOMAIN)
+                    && self
+                        .dflash
+                        .as_ref()
+                        .is_none_or(|draft| !draft.uses_domain(domain))
+                    && self
+                        .mtp
+                        .as_ref()
+                        .is_none_or(|draft| draft.backend.domain_id() != domain),
+                "vision IOMMU domain {domain} is already in use"
+            );
             self.vision = Some(Encoder::load_cancellable(
                 &self.options,
                 &self.loader.store,
@@ -54,6 +76,10 @@ impl Qwen35 {
             plan_id,
         } = prepared;
         input.validate()?;
+        ensure!(
+            input.next_position <= self.weights.config.max_position_embeddings,
+            "prompt RoPE coordinate out of range"
+        );
         ensure!(
             self.round.is_none(),
             "Qwen3.5 verification transaction is active"

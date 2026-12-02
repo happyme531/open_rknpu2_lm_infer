@@ -103,10 +103,21 @@ fn vision_profiles(mut options: ModelOptions, images: Vec<PathBuf>) -> Result<Va
         rows.push(m);
     }
     if rows.is_empty() {
-        eprintln!(
-            "Vision input presets: 256x256, 384x256, 512x512; use --image PATH for your inputs"
-        );
-        rows = vec![256, 384, 1024];
+        let root: Value =
+            serde_json::from_slice(&std::fs::read(options.path.join("config.json"))?)?;
+        if root["model_type"] == "minicpmv4_7" {
+            let factor = crate::vision::DownsampleMode::from_config(&root)?.output_factor(&root)?;
+            let m = 32usize.div_ceil(factor) * factor;
+            rows = vec![m * m, 3 * m * m];
+            eprintln!(
+                "Vision input presets: one or three {m}x{m} patch grids; use --image PATH for your inputs"
+            );
+        } else {
+            eprintln!(
+                "Vision input presets: 256x256, 384x256, 512x512; use --image PATH for your inputs"
+            );
+            rows = vec![256, 384, 1024];
+        }
     }
     rows.sort_unstable();
     rows.dedup();
@@ -139,8 +150,8 @@ fn vision_profiles(mut options: ModelOptions, images: Vec<PathBuf>) -> Result<Va
             started.elapsed().as_secs_f64(),
             crate::progress::eta(index, shapes.len(), started.elapsed().as_secs_f64()),
         );
-        backend.prepare(shape.k, shape.n, shape.rows)?;
-        let mut profile = backend.profile(shape.k, shape.n)?;
+        backend.prepare_with_activation(shape.k, shape.n, shape.rows, shape.activation)?;
+        let mut profile = backend.profile_with_activation(shape.k, shape.n, shape.activation)?;
         profile["projection"] = json!(shape.name);
         profiles.push(profile);
     }

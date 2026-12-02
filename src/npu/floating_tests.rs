@@ -88,7 +88,6 @@ fn floating_profiles_preserve_weights_and_reload_without_search() -> Result<()> 
 #[ignore = "requires exclusive RK3588 NPU access"]
 fn fused_gelu_collects_tails_and_reuses_resident_weights() -> Result<()> {
     let _lock = crate::validation::BoardLock::acquire()?;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
     for mask in [1, 2, 4, 3, 7] {
         let mut options = ModelOptions {
             path: std::path::PathBuf::new(),
@@ -123,9 +122,15 @@ fn fused_gelu_collects_tails_and_reuses_resident_weights() -> Result<()> {
                 .map(|i| ((i * 13 % 71) as f32 - 35.) / 128.)
                 .collect();
             let bias: Vec<_> = (0..n).map(|i| (i as f32 - 17.) / 32.).collect();
-            let first = backend.load(&weight, &bias, k, n)?;
-            let second = backend.load(&vec![0.; k * n], &vec![0.; n], k, n)?;
-            for rows in [3, 129, 260] {
+            let first = backend.load_with_activation(&weight, &bias, k, n, Activation::GeluTanh)?;
+            let second = backend.load_with_activation(
+                &vec![0.; k * n],
+                &vec![0.; n],
+                k,
+                n,
+                Activation::GeluTanh,
+            )?;
+            for (index, rows) in [3, 129, 260].into_iter().enumerate() {
                 let input: Vec<_> = (0..rows * k)
                     .map(|i| ((i * 7 % 83) as f32 - 41.) / 32.)
                     .collect();
@@ -135,10 +140,10 @@ fn fused_gelu_collects_tails_and_reuses_resident_weights() -> Result<()> {
                 let mut expected = Vec::new();
                 for (index, linear) in [&first, &second, &first].into_iter().enumerate() {
                     let actual = if storage {
-                        linear.run_half_gelu(&pool, &input_half, &mut out_half, rows)?;
+                        linear.run_half(&input_half, &mut out_half, rows)?;
                         crate::ops::vision_half::widen(&out_half)
                     } else {
-                        linear.run_gelu(&pool, &input, &mut out_float, rows)?;
+                        linear.run(&input, &mut out_float, rows)?;
                         out_float.clone()
                     };
                     if index == 1 {
@@ -171,9 +176,21 @@ fn fused_gelu_collects_tails_and_reuses_resident_weights() -> Result<()> {
                     }
                 }
                 let work = backend.work.lock().unwrap();
-                assert_eq!(work.len(), 1);
-                assert!(work.get(&(k, n, 0)).unwrap().gelu.is_some());
+                assert_eq!(work.len(), (index + 1).min(2));
+                let prepared = &work[&(k, n, Activation::GeluTanh, rows)];
+                assert_eq!(prepared.strategy.activation, RK_NPU_MM_ACT_GELU_TANH);
+                assert_eq!(prepared.strategy.k_tile, 0);
+                assert!(prepared.strategy.m_tile <= 128);
             }
+            let key = |m| (k, n, Activation::GeluTanh, m);
+            let retained = backend.work.lock().unwrap()[&key(129)].workspace.raw;
+            first.prepare(129)?;
+            assert_eq!(first.prepared_workspace(), Some((129, retained as usize)));
+            first.prepare(3)?;
+            let work = backend.work.lock().unwrap();
+            assert_eq!(work.len(), 2);
+            assert!(work.contains_key(&key(3)));
+            assert_eq!(work[&key(129)].workspace.raw, retained);
         }
         assert_eq!(device.stats()["tune_calls"], 0);
     }

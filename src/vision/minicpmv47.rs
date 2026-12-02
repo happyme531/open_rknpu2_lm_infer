@@ -16,6 +16,7 @@ pub(crate) struct Processor {
     max_slices: usize,
     resolution: usize,
     downsample: DownsampleMode,
+    output_factor: usize,
     slice_start: u32,
     slice_end: u32,
     newline: u32,
@@ -71,6 +72,7 @@ impl Processor {
             },
             resolution,
             downsample,
+            output_factor: downsample.output_factor(root)?,
             slice_start: id("slice_start_id")?,
             slice_end: id("slice_end_id")?,
             newline: id("newline_id")?,
@@ -94,7 +96,10 @@ impl Processor {
         let thumb = super::resize::bicubic(image.clone(), tw as u32, th as u32);
         let mut hash = Sha256::new();
         hash.update(b"minicpmv47-pil-bicubic-v1");
-        hash.update([self.downsample.merge_factor() as u8]);
+        hash.update([
+            self.downsample.merge_factor() as u8,
+            self.output_factor as u8,
+        ]);
         for v in mean.iter().chain(&std) {
             hash.update(v.to_le_bytes());
         }
@@ -148,6 +153,7 @@ impl Processor {
                 crops,
                 slice_grid: grid,
                 downsample_mode: self.downsample,
+                output_factor: self.output_factor,
             },
         })
     }
@@ -181,7 +187,7 @@ impl Processor {
             h = (self.resolution as f64 / ratio.sqrt()).trunc();
             w = (h * ratio).trunc();
         }
-        let divisor = PATCH * self.downsample.merge_factor();
+        let divisor = PATCH * self.output_factor;
         [aligned(h, divisor), aligned(w, divisor)]
     }
 
@@ -196,12 +202,13 @@ impl Processor {
             crops,
             slice_grid,
             downsample_mode,
+            output_factor,
         } = &input.images[image_index].data
         else {
             anyhow::bail!("expected MiniCPM-V image patches");
         };
         ensure!(
-            *downsample_mode == self.downsample,
+            *downsample_mode == self.downsample && *output_factor == self.output_factor,
             "MiniCPM-V image downsampling mismatch"
         );
         if let Some(image_ids) = &self.image_ids {
@@ -218,8 +225,7 @@ impl Processor {
                 }
                 (self.slice_start, self.slice_end)
             };
-            let tokens =
-                crop.grid_hw.iter().product::<usize>() / self.downsample.merge_factor().pow(2);
+            let tokens = crop.grid_hw.iter().product::<usize>() / self.output_factor.pow(2);
             input.tokens.push(start);
             input.image_spans.push(VisualSpan {
                 start: input.tokens.len(),
@@ -278,13 +284,13 @@ impl Processor {
             positions[start..end].fill([origin; 3]);
             positions[start] = [origin, origin.saturating_sub(1), origin.saturating_sub(1)];
 
-            let [th, tw] = crops[0].grid_hw.map(|n| n / self.downsample.merge_factor());
+            let [th, tw] = crops[0].grid_hw.map(|n| n / self.output_factor);
             let [r, c] = slice_grid.unwrap_or([1, 1]);
             let [sh, sw] = crops
                 .get(1)
                 .unwrap_or(&crops[0])
                 .grid_hw
-                .map(|n| n / self.downsample.merge_factor());
+                .map(|n| n / self.output_factor);
             let [ch, cw] = [r * sh, c * sw];
             positions[thumb.end()] = [origin, origin + ch, origin + cw];
             let h_coords = canvas_axis(th, ch);

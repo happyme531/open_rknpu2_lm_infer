@@ -297,6 +297,7 @@ impl Engine {
             for key in [
                 "batch",
                 "batch_prefix",
+                "vision",
                 "kv_payload_bytes",
                 "kv_cpu_metadata_bytes_estimate",
                 "rss_kib",

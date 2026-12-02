@@ -24,6 +24,10 @@ pub struct DFlash {
     pub(super) markov: Option<super::markov::Markov>,
 }
 impl DFlash {
+    pub(crate) fn uses_domain(&self, domain: u32) -> bool {
+        self.backends.iter().any(|b| b.domain_id() == domain)
+    }
+
     fn context_projection(&self, features: &[f32]) -> Result<Vec<f32>> {
         let rows = features.len() / self.config.context_width();
         ensure!(

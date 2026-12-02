@@ -1,12 +1,15 @@
 //! C7 BF16 ViT, lazy-loaded onto a dedicated FP16 device backend.
 mod encoder;
 mod load;
+mod minicpmv47;
 mod storage;
 use crate::{
     layers::layer_norm::LayerNorm,
-    npu::{Backend, FloatLinear},
+    npu::{Activation, Backend, FloatLinear},
 };
 pub use encoder::Encoder;
+#[cfg(feature = "model-minicpmv47")]
+pub(crate) use minicpmv47::tuning_shapes as minicpmv47_shapes;
 
 use crate::model::LinearShape;
 
@@ -20,16 +23,22 @@ pub fn tuning_shapes(path: &std::path::Path, rows: &[usize]) -> anyhow::Result<V
             "vision patch rows must be a positive multiple of four"
         );
         let h = c.hidden;
-        for (name, rows, k, n) in [
-            ("patch", m, 1536, h),
-            ("qkv", m, h, 3 * h),
-            ("attention_output", m, h, h),
-            ("mlp_up", m, h, c.intermediate),
-            ("mlp_down", m, c.intermediate, h),
-            ("merger_fc1", m / 4, 4 * h, 4 * h),
-            ("merger_fc2", m / 4, 4 * h, c.out),
+        for (name, rows, k, n, activation) in [
+            ("patch", m, 1536, h, Activation::None),
+            ("qkv", m, h, 3 * h, Activation::None),
+            ("attention_output", m, h, h, Activation::None),
+            ("mlp_up", m, h, c.intermediate, Activation::GeluTanh),
+            ("mlp_down", m, c.intermediate, h, Activation::None),
+            ("merger_fc1", m / 4, 4 * h, 4 * h, Activation::None),
+            ("merger_fc2", m / 4, 4 * h, c.out, Activation::None),
         ] {
-            shapes.push(LinearShape { name, rows, k, n });
+            shapes.push(LinearShape {
+                name,
+                rows,
+                k,
+                n,
+                activation,
+            });
         }
     }
     Ok(shapes)
@@ -80,6 +89,8 @@ mod tests {
         std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config)?)?;
         let shapes = tuning_shapes(dir.path(), &[384])?;
         assert_eq!(shapes.len(), 7);
+        assert_eq!(shapes[3].activation, Activation::GeluTanh);
+        assert_eq!(shapes[5].activation, Activation::None);
         assert_eq!((shapes[0].rows, shapes[0].k, shapes[0].n), (384, 1536, 512));
         assert_eq!((shapes[4].k, shapes[4].n), (2048, 512));
         assert_eq!((shapes[5].rows, shapes[5].k, shapes[5].n), (96, 2048, 2048));

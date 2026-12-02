@@ -66,6 +66,7 @@ pub struct LinearShape {
     pub rows: usize,
     pub k: usize,
     pub n: usize,
+    pub activation: crate::npu::Activation,
 }
 
 pub fn vision_tuning_shapes(path: &std::path::Path, rows: &[usize]) -> Result<Vec<LinearShape>> {

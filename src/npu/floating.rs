@@ -2,24 +2,47 @@
 //! load shape profiles; explicit preparation can search complete host calls.
 use super::*;
 use crate::progress::TuningSource;
-#[path = "floating_gelu.rs"]
-mod gelu;
+use std::time::Instant;
 #[cfg(test)]
 #[path = "floating_tests.rs"]
 mod tests;
 
 pub(super) struct FloatWork {
     untuned: bool,
-    gelu: Option<Handle<rk_npu_mm_gelu_workspace>>,
     workspace: Handle<rk_npu_mm_tuned_workspace>,
     strategy: rk_npu_mm_strategy,
+    last_used: Instant,
 }
-type WorkKey = (usize, usize, usize);
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Activation {
+    None,
+    GeluTanh,
+}
+impl Activation {
+    fn native(self) -> rk_npu_mm_activation {
+        match self {
+            Self::None => RK_NPU_MM_ACT_NONE,
+            Self::GeluTanh => RK_NPU_MM_ACT_GELU_TANH,
+        }
+    }
+}
+type WorkKey = (usize, usize, Activation, usize);
 pub(super) type Workspaces = BTreeMap<WorkKey, FloatWork>;
+const VISION_WORKSPACES_PER_PROJECTION: usize = 2;
+
+fn projection_workspaces(
+    works: &Workspaces,
+    k: usize,
+    n: usize,
+    activation: Activation,
+) -> impl Iterator<Item = (&WorkKey, &FloatWork)> + Clone {
+    works.range((k, n, activation, 0)..=(k, n, activation, usize::MAX))
+}
+
 #[derive(Clone)]
 pub struct FloatBackend {
-    // Each geometry keeps one changing row shape and, for participating
-    // decoders, a separate full prefill shape.
+    // Vision keeps two logical row shapes per projection. Decoders keep one
+    // changing row shape and, when requested, a separate full prefill shape.
     work: Arc<Mutex<Workspaces>>,
     device: Backend,
     dtype: rk_npu_mm_dtype,
@@ -33,6 +56,7 @@ pub struct FloatLinear {
     k: usize,
     n: usize,
     owner: FloatBackend,
+    activation: Activation,
 }
 fn cache_directory(options: &ModelOptions) -> Result<Option<CString>> {
     if options.tune_cache.as_os_str().is_empty() {
@@ -54,6 +78,7 @@ fn config(
     rows: usize,
     dtype: rk_npu_mm_dtype,
     host_type: rk_npu_mm_host_type,
+    activation: Activation,
 ) -> Result<rk_npu_mm_autotune_config> {
     ensure!(
         [k, n, rows].iter().all(|&v| v > 0 && v <= 65504),
@@ -64,6 +89,7 @@ fn config(
     c.dtype = dtype;
     c.host_type = host_type;
     c.with_bias = 1;
+    c.activation = activation.native();
     c.allowed_npu_core_mask = b.options.npu_mask;
     c.allowed_cpu_core_mask = b.options.cpu_mask;
     Ok(c)
@@ -84,21 +110,33 @@ impl FloatBackend {
         self.prefill_chunk = Some(rows);
         self
     }
-    fn work_key(&self, k: usize, n: usize, rows: usize) -> WorkKey {
+    fn work_key(&self, k: usize, n: usize, rows: usize, activation: Activation) -> WorkKey {
         (
             k,
             n,
-            if self.prefill_chunk == Some(rows) {
+            activation,
+            if self.keeps_vision_rows() || self.prefill_chunk == Some(rows) {
                 rows
             } else {
                 0
             },
         )
     }
-    fn prepared<'a>(&self, works: &'a Workspaces, k: usize, n: usize) -> Option<&'a FloatWork> {
+    fn prepared<'a>(
+        &self,
+        works: &'a Workspaces,
+        k: usize,
+        n: usize,
+        activation: Activation,
+    ) -> Option<&'a FloatWork> {
+        if self.keeps_vision_rows() {
+            return projection_workspaces(works, k, n, activation)
+                .map(|(_, work)| work)
+                .max_by_key(|work| work.last_used);
+        }
         works
-            .get(&(k, n, 0))
-            .or_else(|| works.get(&(k, n, self.prefill_chunk?)))
+            .get(&(k, n, activation, 0))
+            .or_else(|| works.get(&(k, n, activation, self.prefill_chunk?)))
     }
     pub(crate) fn select_prefill_workspaces(&self, rows: &[usize]) {
         let mut work = self.work.lock().unwrap();
@@ -117,7 +155,7 @@ impl FloatBackend {
             let b = self.device.0.lock().unwrap();
             b.domain.idle.lock().unwrap()[b.lane]
                 .floating
-                .extend(work.extract_if(.., |&(_, _, m), _| m == prefill));
+                .extend(work.extract_if(.., |&(_, _, _, m), _| m == prefill));
         }
         work.retain(|_, w| rows.contains(&(w.strategy.M as usize)));
     }
@@ -132,6 +170,9 @@ impl FloatBackend {
     }
     fn is_decoder(&self) -> bool {
         matches!(self.source, TuningSource::Mtp | TuningSource::Dflash)
+    }
+    fn keeps_vision_rows(&self) -> bool {
+        matches!(self.source, TuningSource::Vision)
     }
     /// Native BF16 arithmetic and resident BF16 weights, with FP32 host IO.
     pub fn bf16(device: Backend) -> Self {
@@ -156,29 +197,43 @@ impl FloatBackend {
     /// Search is controlled by the explicit tune_search option. Ordinary
     /// inference loads profiles and uses the baseline on a cache miss.
     pub fn prepare(&self, k: usize, n: usize, rows: usize) -> Result<()> {
-        self.prepare_for_weights(k, n, rows, ptr::null())
+        self.prepare_with_activation(k, n, rows, Activation::None)
     }
-    fn prepare_for_weights(
+    pub(crate) fn prepare_with_activation(
         &self,
         k: usize,
         n: usize,
         rows: usize,
-        weight: *const rk_npu_mm_tuned_weights,
+        activation: Activation,
     ) -> Result<()> {
         let mut works = self.work.lock().unwrap();
-        let key = self.work_key(k, n, rows);
-        if works.get(&key).is_some_and(|w| {
+        self.prepare_for_weights(&mut works, k, n, rows, activation, ptr::null())
+    }
+    fn prepare_for_weights(
+        &self,
+        works: &mut Workspaces,
+        k: usize,
+        n: usize,
+        rows: usize,
+        activation: Activation,
+        weight: *const rk_npu_mm_tuned_weights,
+    ) -> Result<()> {
+        let key = self.work_key(k, n, rows, activation);
+        if let Some(work) = works.get_mut(&key).filter(|w| {
             w.strategy.M as usize == rows
                 && (weight.is_null()
                     || unsafe { rk_npu_mm_tuned_weights_match(weight, &w.strategy) } == 0)
         }) {
-            if works[&key].untuned && !crate::progress::notice_recorded() {
+            if self.keeps_vision_rows() {
+                work.last_used = Instant::now();
+            }
+            if work.untuned && !crate::progress::notice_recorded() {
                 self.report_untuned(rows, k, n);
             }
             return Ok(());
         }
         let mut b = self.device.0.lock().unwrap();
-        let cfg = config(&b, k, n, rows, self.dtype, self.host_type)?;
+        let cfg = config(&b, k, n, rows, self.dtype, self.host_type, activation)?;
         let mut strategy = rk_npu_mm_strategy::default();
         let mut found = false;
         if b.options.tune {
@@ -206,7 +261,10 @@ impl FloatBackend {
             if !found && b.options.tune_search {
                 let mut cfg = cfg;
                 cfg.verbose = i32::from(tracing::enabled!(tracing::Level::DEBUG));
-                eprintln!("Tuning floating: dtype={} M={rows} K={k} N={n}", self.dtype);
+                eprintln!(
+                    "Tuning floating: dtype={} activation={activation:?} M={rows} K={k} N={n}",
+                    self.dtype
+                );
                 b.tune_calls += 1;
                 check(
                     unsafe {
@@ -266,13 +324,24 @@ impl FloatBackend {
             unsafe { rk_npu_mm_tuned_workspace_create(b.domain.raw, &strategy, &mut raw) },
             "floating workspace",
         )?;
+        let workspace = Handle::new(raw, rk_npu_mm_tuned_workspace_free, "floating workspace")?;
+        if self.keeps_vision_rows() && !works.contains_key(&key) {
+            let siblings = projection_workspaces(works, k, n, activation);
+            if siblings.clone().count() >= VISION_WORKSPACES_PER_PROJECTION
+                && let Some(victim) = siblings
+                    .min_by_key(|(_, w)| w.last_used)
+                    .map(|(&key, _)| key)
+            {
+                works.remove(&victim);
+            }
+        }
         works.insert(
             key,
             FloatWork {
                 untuned: !found,
-                gelu: None,
-                workspace: Handle::new(raw, rk_npu_mm_tuned_workspace_free, "floating workspace")?,
+                workspace,
                 strategy,
+                last_used: Instant::now(),
             },
         );
         if !found {
@@ -286,13 +355,22 @@ impl FloatBackend {
     }
     /// The currently prepared strategy, including measured complete-call cost.
     pub fn profile(&self, k: usize, n: usize) -> Result<Value> {
+        self.profile_with_activation(k, n, Activation::None)
+    }
+    pub(crate) fn profile_with_activation(
+        &self,
+        k: usize,
+        n: usize,
+        activation: Activation,
+    ) -> Result<Value> {
         let works = self.work.lock().unwrap();
         let s = &self
-            .prepared(&works, k, n)
+            .prepared(&works, k, n, activation)
             .context("floating shape is not prepared")?
             .strategy;
         Ok(json!({
             "m": s.M, "k": s.K, "n": s.N, "dtype": s.dtype, "host_type": s.host_type,
+            "activation": s.activation,
             "m_tile": s.m_tile, "n_tile": s.options.n_tile,
             "task_m_tile": s.task_m_tile, "fused_io": s.fused_io,
             "k_tile": s.k_tile, "npu_reduce": i32::from(s.k_tile > 0),
@@ -307,6 +385,16 @@ impl FloatBackend {
     }
     /// Weight is row-major [N,K], as in safetensors/torch Linear.
     pub fn load(&self, weight: &[f32], bias: &[f32], k: usize, n: usize) -> Result<FloatLinear> {
+        self.load_with_activation(weight, bias, k, n, Activation::None)
+    }
+    pub fn load_with_activation(
+        &self,
+        weight: &[f32],
+        bias: &[f32],
+        k: usize,
+        n: usize,
+        activation: Activation,
+    ) -> Result<FloatLinear> {
         ensure!(
             k.checked_mul(n) == Some(weight.len()) && bias.len() == n,
             "floating weight shape mismatch"
@@ -316,7 +404,7 @@ impl FloatBackend {
             "nonfinite floating bias"
         );
         let b = self.device.0.lock().unwrap();
-        let cfg = config(&b, k, n, 1, self.dtype, self.host_type)?;
+        let cfg = config(&b, k, n, 1, self.dtype, self.host_type, activation)?;
         let mut half = vec![0; weight.len()];
         for i in 0..k {
             for j in 0..n {
@@ -361,6 +449,7 @@ impl FloatBackend {
             k,
             n,
             owner: self.clone(),
+            activation,
         })
     }
 }
@@ -370,12 +459,22 @@ impl FloatLinear {
     pub(crate) fn prepared_workspace(&self) -> Option<(usize, usize)> {
         let work = self.owner.work.lock().unwrap();
         self.owner
-            .prepared(&work, self.k, self.n)
+            .prepared(&work, self.k, self.n, self.activation)
             .map(|w| (w.strategy.M as usize, w.workspace.raw as usize))
     }
     pub fn prepare(&self, rows: usize) -> Result<()> {
-        self.owner
-            .prepare_for_weights(self.k, self.n, rows, self.weight.raw)
+        let mut works = self.owner.work.lock().unwrap();
+        self.prepare_in(&mut works, rows)
+    }
+    fn prepare_in(&self, works: &mut Workspaces, rows: usize) -> Result<()> {
+        self.owner.prepare_for_weights(
+            works,
+            self.k,
+            self.n,
+            rows,
+            self.activation,
+            self.weight.raw,
+        )
     }
     pub fn run(&self, input: &[f32], output: &mut [f32], rows: usize) -> Result<()> {
         ensure!(
@@ -391,81 +490,6 @@ impl FloatLinear {
         );
         self.run_typed(input, output, rows)
     }
-    /// Fused NPU GEMM, channel bias and tanh GELU; direct FP16 collection.
-    pub fn run_half_gelu(
-        &self,
-        pool: &rayon::ThreadPool,
-        input: &[u16],
-        output: &mut [u16],
-        rows: usize,
-    ) -> Result<()> {
-        self.with_gelu_view(input, rows, |view| gelu::collect_half(pool, view, output))
-    }
-    /// FP32 activation storage keeps the same fused NPU FFN operation.
-    pub fn run_gelu(
-        &self,
-        pool: &rayon::ThreadPool,
-        input: &[f32],
-        output: &mut [f32],
-        rows: usize,
-    ) -> Result<()> {
-        let input = crate::ops::vision_half::narrow(input);
-        self.with_gelu_view(&input, rows, |view| gelu::collect_float(pool, view, output))
-    }
-    fn with_gelu_view(
-        &self,
-        input: &[u16],
-        rows: usize,
-        collect: impl FnOnce(&rk_npu_mm_gelu_view) -> Result<()>,
-    ) -> Result<()> {
-        ensure!(
-            self.owner.dtype == RK_NPU_MM_F16,
-            "fused GELU requires FP16 weights"
-        );
-        ensure!(
-            rows > 0 && rows.checked_mul(self.k) == Some(input.len()),
-            "fused GELU input shape mismatch"
-        );
-        self.prepare(rows)?;
-        let mut works = self.owner.work.lock().unwrap();
-        let w = works
-            .get_mut(&self.owner.work_key(self.k, self.n, rows))
-            .unwrap();
-        if w.gelu.is_none() {
-            let device = self.owner.device.0.lock().unwrap();
-            let mut cfg = rk_npu_mm_gelu_config::default();
-            unsafe {
-                rk_npu_mm_gelu_config_init(&mut cfg, rows as i32, self.n as i32, self.k as i32)
-            };
-            cfg.core_mask = device.options.npu_mask;
-            let mut raw = ptr::null_mut();
-            check(
-                unsafe { rk_npu_mm_gelu_prepare(device.domain.raw, &cfg, &mut raw) },
-                "fused GELU workspace",
-            )?;
-            w.gelu = Some(Handle::new(
-                raw,
-                rk_npu_mm_gelu_free,
-                "fused GELU workspace",
-            )?);
-        }
-        let mut view = rk_npu_mm_gelu_view::default();
-        check(
-            unsafe {
-                rk_npu_mm_gelu_run_weights(
-                    w.gelu.as_ref().unwrap().raw,
-                    input.as_ptr(),
-                    std::mem::size_of_val(input) as u64,
-                    self.weight.raw,
-                    self.bias.as_ptr(),
-                    &mut view,
-                )
-            },
-            "fused GELU run",
-        )?;
-        // Keep the shared workspace borrowed until collection finishes.
-        collect(&view)
-    }
     // Only the two typed entrypoints above choose host storage. The ABI accepts
     // either representation with byte lengths; preparation and execution agree.
     fn run_typed<T>(&self, input: &[T], output: &mut [T], rows: usize) -> Result<()> {
@@ -475,10 +499,10 @@ impl FloatLinear {
                 && rows.checked_mul(self.n) == Some(output.len()),
             "floating Linear input/output shape mismatch"
         );
-        self.prepare(rows)?;
-        let works = self.owner.work.lock().unwrap();
+        let mut works = self.owner.work.lock().unwrap();
+        self.prepare_in(&mut works, rows)?;
         let w = works
-            .get(&self.owner.work_key(self.k, self.n, rows))
+            .get(&self.owner.work_key(self.k, self.n, rows, self.activation))
             .unwrap();
         check(
             unsafe {

@@ -96,15 +96,12 @@ impl ImageProcessor {
         let mut decoded = DynamicImage::from_decoder(decoder).context("decode image")?;
         decoded.apply_orientation(orientation);
         let decoded = decoded.to_rgb8();
-        let ProcessorLayout::Qwen35 {
-            min_pixels,
-            max_pixels,
-        } = self.layout
-        else {
-            let ProcessorLayout::MiniCpmV47(ref p) = self.layout else {
-                unreachable!()
-            };
-            return p.prepare(decoded, self.mean, self.std);
+        let (min_pixels, max_pixels) = match &self.layout {
+            ProcessorLayout::Qwen35 {
+                min_pixels,
+                max_pixels,
+            } => (*min_pixels, *max_pixels),
+            ProcessorLayout::MiniCpmV47(p) => return p.prepare(decoded, self.mean, self.std),
         };
         let (sw, sh) = decoded.dimensions();
         let (height, width) = smart_resize(sh as usize, sw as usize, min_pixels, max_pixels)?;

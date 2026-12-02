@@ -26,6 +26,15 @@ impl DownsampleMode {
         }
     }
 
+    pub(crate) fn output_factor(self, root: &serde_json::Value) -> Result<usize> {
+        let rounds = root["merger_times"].as_u64().unwrap_or(1);
+        ensure!(
+            (1..=5).contains(&rounds),
+            "unsupported MiniCPM-V merger count"
+        );
+        Ok(self.merge_factor() << (rounds - 1))
+    }
+
     pub fn merge_factor(self) -> usize {
         match self {
             Self::X16 => 4,
@@ -50,6 +59,7 @@ pub enum PreparedImageData {
         crops: Vec<CropPatches>,
         slice_grid: Option<[usize; 2]>,
         downsample_mode: DownsampleMode,
+        output_factor: usize,
     },
 }
 
@@ -88,6 +98,7 @@ impl PreparedImage {
                 crops,
                 slice_grid,
                 downsample_mode,
+                output_factor,
             } => {
                 let slices = if let Some([r, c]) = *slice_grid {
                     ensure!(r > 0 && c > 0, "empty image slice grid");
@@ -99,13 +110,13 @@ impl PreparedImage {
                     slices.and_then(|n| n.checked_add(1)) == Some(crops.len()),
                     "image slice count mismatch"
                 );
+                ensure!(
+                    *output_factor >= downsample_mode.merge_factor()
+                        && output_factor.is_power_of_two(),
+                    "invalid image output merge factor"
+                );
                 for crop in crops {
-                    check(
-                        crop.grid_hw,
-                        downsample_mode.merge_factor(),
-                        588,
-                        &crop.patches,
-                    )?;
+                    check(crop.grid_hw, *output_factor, 588, &crop.patches)?;
                 }
                 ensure!(
                     crops[1..].windows(2).all(|c| c[0].grid_hw == c[1].grid_hw),
@@ -121,9 +132,9 @@ impl PreparedImage {
             PreparedImageData::Qwen35 {
                 grid: [_, h, w], ..
             } => h * w / 4,
-            PreparedImageData::MiniCpmV47 {
-                downsample_mode, ..
-            } => self.patch_rows() / downsample_mode.merge_factor().pow(2),
+            PreparedImageData::MiniCpmV47 { output_factor, .. } => {
+                self.patch_rows() / output_factor.pow(2)
+            }
         }
     }
 

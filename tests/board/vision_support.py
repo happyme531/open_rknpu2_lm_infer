@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 
-def arguments(description, terminal=False, photos_required=True):
+def arguments(description, terminal=False, photos_required=True, batch=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--model', required=True, type=Path)
@@ -17,6 +17,14 @@ def arguments(description, terminal=False, photos_required=True):
     parser.add_argument('--spec-draft-sampling', choices=('greedy', 'probabilistic'), default='greedy')
     if terminal:
         parser.add_argument('--python-deps', type=Path)
+    if batch:
+        parser.add_argument('--image', required=True, type=Path)
+        parser.add_argument('--parallel', type=int, nargs='+', default=[4])
+        parser.add_argument('--expert-storage', choices=('stream', 'resident'))
+        parser.add_argument('--expert-store', type=Path)
+        parser.add_argument('--question', default='Describe the image briefly.')
+        parser.add_argument('--expect', nargs='*', default=[])
+        parser.add_argument('--max-tokens', type=int, default=16)
     args = parser.parse_args()
     for name in ('binary', 'model', 'photos', 'output'):
         value = getattr(args, name)

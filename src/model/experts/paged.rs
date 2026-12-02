@@ -33,6 +33,8 @@ pub(crate) struct Paging {
     // Layers execute serially; retain the large prompt workspace only once.
     workspace: RefCell<Workspace>,
 }
+pub(crate) const COLD_DOMAIN: u32 = 1;
+
 impl Paging {
     pub fn timeline(&self) -> Timeline {
         self.timeline.clone()
@@ -43,7 +45,7 @@ impl Paging {
     }
     pub fn new(options: &ModelOptions, store: Arc<Store>, slots: usize) -> Result<Self> {
         let g = store.geometry();
-        let cold = Backend::new(options, 1)?.moe_slots(g.hidden, g.intermediate, 16)?;
+        let cold = Backend::new(options, COLD_DOMAIN)?.moe_slots(g.hidden, g.intermediate, 16)?;
         let (layers, experts) = (g.layers, g.experts);
         let timeline = Timeline::from_environment();
         Ok(Self {
