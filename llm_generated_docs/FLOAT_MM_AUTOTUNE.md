@@ -10,9 +10,11 @@
 
 FP16 搜索9种完整 A/D 配方：normal/normal、normal/native、native/normal、native/native、panel8/native、panel16/native、normal/panel8、panel8/panel8、panel16/panel16。panel 指每8/16行一个局部通道块，FP16 原子为8个元素；输入 pack、输出 collection、CNA/DPU 寄存器和 task 地址偏移同步匹配该布局。
 
-host 物理 M 搜索实际逻辑 M 及16/32/64/96/128/192/256/384/512/768/1024中小于 M 且不小于 `max(16,M/8)` 的值；N tile 搜索0/128/256/512/1024/2048及按允许核数平分的32对齐值。另细搜硬件 task M 上限0/8/16/32/64/96/128/192/256，以及按允许核数的一至四倍分组均分物理 M 得到的候选，0表示按 CBUF 推导；这与 host 物理 M 分块是两个参数。panel task 保持8/16行对齐，并受对应 CBUF 和 stride 范围约束。当前 panel8 A 的 K≤1024、panel16 A 的 K≤2048；normal A + panel8 D 可用于 CBUF 能容纳完整 panel 的更大 K。
+host 物理 M 搜索实际逻辑 M 及16/32/64/96/128/192/256/384/512/768/1024中小于 M 且不小于 `max(16,M/8)` 的值；N tile 搜索0/128/256/512/1024/2048/4096及按允许核数平分的32对齐值。另细搜硬件 task M 上限0/8/16/32/64/96/128/192/256，以及按允许核数的一至四倍分组均分物理 M 得到的候选，0表示按 CBUF 推导；这与 host 物理 M 分块是两个参数。panel task 保持8/16行对齐，并受对应 CBUF 和 stride 范围约束。当前 panel8 A 的 K≤1024、panel16 A 的 K≤2048；normal A + panel8 D 可用于 CBUF 能容纳完整 panel 的更大 K。
 
-搜索先用完整调用扫描布局/M/N/K，每种布局与 K partition 的优胜配置再用用户指定的 warmup/loops/repeats 细测 task M 及两种 host IO：分阶段转换、转换与 device pack/输出收集+bias 融合。融合 IO 当前用于完整 K 路径。最终 fastest/stable 来自细测。只去重相同 cap 值，不再因 task 数量相同而删除候选：160+96与128+128同为两个 task，但负载平衡不同。M128 native/native、Ntile0、默认 task M、分阶段 IO 始终参与正式细测作为基线。尾部补零并返回紧凑逻辑输出；NPU mask、CPU affinity 和线程数固定。
+粗搜保留默认基线、所有合法的完整 K 候选和估算访存量最低的两个 split-K 分区。粗搜、细测均执行完整调用和数值检查。精简候选没有通过数值检查时重试完整搜索，缓存校验继续使用完整合法集合。
+
+每种布局与 K 分区的优胜配置再用用户指定的 warmup/loops/repeats 细测 task M 及两种 host IO：分阶段转换、转换与 device pack/输出收集+bias 融合。融合 IO 当前用于完整 K 路径。最终 fastest/stable 来自细测。只去重相同 cap 值，不再因 task 数量相同而删除候选：160+96与128+128同为两个 task，但负载平衡不同。普通 FP16 的正式细测包含 M128 native/native、默认 task M、分阶段 IO 基线。K 大于 5120 时基线用 Ktile4096，N 大于 8192 时用 Ntile4096。尾部补零并返回紧凑逻辑输出；NPU mask、CPU affinity 和线程数固定。
 
 BF16 保留原有 normal/native A/D、N tile 与 M32/64/128/256/512 搜索和缓存 revision1。按用户要求，本轮不运行 BF16 CPU 数值计算。FP16 使用 revision7；当前库只读取当前格式，不再保留实验 revision2–6 的兼容分支。清理前已将本机验证通过、数学路径兼容的旧策略一次性转存为当前格式。其他机器的旧缓存按 miss 处理，可用显式调优重建；普通推理只读缓存，不迁移、不搜索、不写入。
 
@@ -69,7 +71,9 @@ open_rknpu2_lm_infer -m MODEL tune --vision --image photo.jpg --image other.png 
 - `tune=true, tune_search=false`：只读 profile；miss 使用基线。
 - `tune=true, tune_search=true`：显式准备时搜索 miss 并保存。
 
-`FloatLinear::run` 使用 FP32 host IO；`FloatLinear::run_half` 使用 FP16 host IO。两者使用准备好的策略，通过一个 `rk_npu_mm_tuned_run_weights` 调用完成计算。Rust 不管理 K 循环、partial 或权重分区。视觉 Linear 自动读取 `<tune-cache>/floating/` 下的相应 FP16 storage profile，无需改变模型权重。host 类型参与缓存身份，因此旧 FP32 host profile 不能视为新 FP16 storage 的调优结果。workspace 按 K/N 共享，只保留每个 K/N 最近的逻辑 M，限制非方图形状变化导致的常驻内存增长。Qwen3.5 量化 decoder 与 Attention 调优保持各自入口。
+`FloatLinear::run` 使用 FP32 host IO，`FloatLinear::run_half` 使用 FP16 host IO。两者通过 `rk_npu_mm_tuned_run_weights` 执行准备好的策略。对于启用 tanh GELU 的投影，native workspace 按 `m_tile` 提交完整 K 的 GEMM、bias 和 GELU，并将每块输出收集到紧凑的 host 缓冲。
+
+视觉 Linear 从 `<tune-cache>/floating/` 读取匹配 host 类型和 activation 的策略。`tune --vision` 对 Qwen3.5 和 MiniCPM-V 的 `mlp_up` 及 MiniCPM-V 的 `vit_merger_up` 测量融合执行。workspace 按 K/N/activation 共享，每组保留最近使用的两个逻辑 M，供 MiniCPM-V 窗口合并前后的层复用。
 
 ViT默认`--vision-dtype fp16`；手动`--vision-dtype fp32`恢复FP32中间张量和CPU计算，使用`FloatBackend::new`/HOST_F32的独立profile，NPU运算仍是FP16。参数适用于模型CLI、服务启动以及vision probe/profile；Rust使用`ModelOptions::vision_dtype`。没有对应环境变量。切换张量类型不改变K tiling算法，`RK_NPU_MM_K_TILING`继续独立控制是否允许FP16分块＋FP16 NPU归约。
 
