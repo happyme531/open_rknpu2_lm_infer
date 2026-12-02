@@ -1144,35 +1144,43 @@ impl BackendInner {
         }
         let waves = k.div_ceil(4096);
         let balanced = |count: usize| k.div_ceil(count).div_ceil(32).saturating_mul(32).min(k);
-        let prefill_rows = bucket(self.options.chunk)? as i32;
+        let prefill_rows = bucket(self.options.chunk)?;
         let permitted = |tile: usize| unsafe {
-            rk_npu_matmul_k_partition_query(prefill_rows, k as i32, tile as i32) == 0
+            rk_npu_matmul_k_partition_query(prefill_rows as i32, k as i32, tile as i32) == 0
         };
         let mut kt = k.min(4096);
         if !permitted(kt) {
             kt = k.min(2048);
         }
         if self.options.tune {
-            let mut candidates = vec![k.min(4096), balanced(waves), k.min(2048)];
+            let mut tiles = vec![k.min(4096), balanced(waves), k.min(2048)];
             if waves > 1 {
-                candidates.push(balanced(waves + 1));
+                tiles.push(balanced(waves + 1));
             }
-            candidates.sort_unstable();
-            candidates.dedup();
+            tiles.sort_unstable();
+            tiles.dedup();
+            let mut candidates = Vec::with_capacity(tiles.len());
+            for tile in tiles.into_iter().filter(|&tile| permitted(tile)) {
+                let decode = self.w8_strategy((8, k, n, tile), 1)?;
+                if decode.total_us > 0.0 {
+                    candidates.push((tile, 64.0 * decode.total_us));
+                }
+            }
+            candidates.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+
+            let prefill_calls = 128usize.div_ceil(self.options.chunk) as f64;
             let mut best = f64::INFINITY;
-            for candidate in candidates {
-                if !permitted(candidate) {
+            for (candidate, decode_cost) in candidates {
+                // A later candidate's decode alone cannot beat this total.
+                if decode_cost > best {
+                    break;
+                }
+                let prefill = self.w8_strategy((8, k, n, candidate), prefill_rows)?;
+                if prefill.total_us <= 0.0 {
                     continue;
                 }
-                let key = (8, k, n, candidate);
-                let decode = self.w8_strategy(key, 1)?;
-                let prefill = self.w8_strategy(key, bucket(self.options.chunk)?)?;
-                if decode.total_us <= 0.0 || prefill.total_us <= 0.0 {
-                    continue;
-                }
-                let cost = 64.0 * decode.total_us
-                    + 128usize.div_ceil(self.options.chunk) as f64 * prefill.total_us;
-                if cost < best {
+                let cost = decode_cost + prefill_calls * prefill.total_us;
+                if cost < best || (cost == best && candidate < kt) {
                     best = cost;
                     kt = candidate;
                 }
@@ -1651,6 +1659,31 @@ impl Linear {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires RK3588 NPU access"]
+    fn w8_partition_skips_pruned_prefill_in_cache_only_mode() -> Result<()> {
+        let _lock = crate::validation::BoardLock::acquire()?;
+        let cache = tempfile::tempdir()?;
+        let mut options = options(cache.path())?;
+        options.tune = true;
+        let backend = Backend::new(&options, 0)?;
+        let mut b = backend.0.lock().unwrap();
+        let (k, n) = (4096, 64);
+        for (tile, rows, total_us) in [(2048, 1, 10.0), (4096, 1, 1.0), (4096, 64, 2.0)] {
+            b.w8_strategies.insert(
+                ((8, k, n, tile), rows),
+                rk_npu_matmul_strategy {
+                    total_us,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(b.w8_partition(k, n)?, 4096);
+        assert_eq!(b.cache_misses, 0);
+        assert!(b.fallbacks.is_empty());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires exclusive RK3588 NPU access and a fresh test process"]
