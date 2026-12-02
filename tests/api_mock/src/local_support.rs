@@ -1,7 +1,11 @@
 mod vision {
     pub struct ImageProcessor;
     impl ImageProcessor {
-        pub fn load(_: &std::path::Path) -> anyhow::Result<Option<Self>> {
+        pub fn from_config(
+            _: &std::path::Path,
+            _: &serde_json::Value,
+            _: Option<(&tokenizers::Tokenizer, &serde_json::Value)>,
+        ) -> anyhow::Result<Option<Self>> {
             Ok(None)
         }
     }

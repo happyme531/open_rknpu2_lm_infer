@@ -19,7 +19,6 @@ mod stats;
 mod step;
 mod timings;
 mod transaction;
-pub mod vision;
 pub mod weights;
 
 pub use runtime::Qwen35;

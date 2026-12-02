@@ -29,9 +29,12 @@ fn vector(loader: &QuantLoader, name: &str, width: usize) -> Result<Vec<f32>> {
     tensor.floats()
 }
 
-pub(super) fn load(options: ModelOptions, batch_config: Option<BatchConfig>) -> Result<Qwen35> {
+pub(super) fn load(
+    options: ModelOptions,
+    batch_config: Option<BatchConfig>,
+    raw: Value,
+) -> Result<Qwen35> {
     let start = Instant::now();
-    let raw: Value = serde_json::from_slice(&std::fs::read(options.path.join("config.json"))?)?;
     crate::model::registry::require(&raw)?;
     let config = Config::parse(&raw)?;
     ensure!(
@@ -469,13 +472,9 @@ pub(super) fn load(options: ModelOptions, batch_config: Option<BatchConfig>) -> 
         checkpoints,
     );
     let logits = Vec::with_capacity(batch_config.map_or(0, |c| c.slots * info.vocab_size));
-    let vision_patch = match raw["model_type"].as_str() {
-        Some("minicpmv4_7") => Some("model.vision_tower.embeddings.patch_embedding.weight"),
-        Some("qwen3_5" | "qwen3_5_moe") => Some("model.visual.patch_embed.proj.weight"),
-        _ => None,
-    };
-    let supports_vision =
-        raw["vision_config"].is_object() && vision_patch.is_some_and(|p| loader.store.contains(p));
+    let vision_config = crate::vision::VisionFamily::from_config(&raw)
+        .filter(|family| loader.store.contains(family.patch_weight()))
+        .map(|_| raw);
     Ok(Qwen35 {
         options,
         info,
@@ -502,7 +501,7 @@ pub(super) fn load(options: ModelOptions, batch_config: Option<BatchConfig>) -> 
         head_ms: 0.0,
         phases,
         mtp_available,
-        supports_vision,
+        vision_config,
         vision: None,
         round: None,
         mtp: None,

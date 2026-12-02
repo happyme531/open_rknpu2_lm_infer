@@ -24,6 +24,7 @@ pub struct DFlash {
     pub(super) markov: Option<super::markov::Markov>,
 }
 impl DFlash {
+    #[cfg(any(feature = "model-qwen35", feature = "model-minicpmv47"))]
     pub(crate) fn uses_domain(&self, domain: u32) -> bool {
         self.backends.iter().any(|b| b.domain_id() == domain)
     }

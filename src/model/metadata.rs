@@ -25,7 +25,7 @@ fn optional_config(path: &Path) -> Result<Option<Value>> {
     Ok(Some(config))
 }
 
-pub(crate) fn sampling_defaults(path: &Path) -> Result<SamplingParams> {
+pub(crate) fn sampling_defaults(path: &Path, root: Option<&Value>) -> Result<SamplingParams> {
     #[derive(Deserialize)]
     struct GenerationSampling {
         temperature: Option<f32>,
@@ -43,7 +43,11 @@ pub(crate) fn sampling_defaults(path: &Path) -> Result<SamplingParams> {
         config
     } else {
         config_path = path.join("config.json");
-        let Some(Value::Object(mut config)) = optional_config(&config_path)? else {
+        let config = match root {
+            Some(root) => Some(root.clone()),
+            None => optional_config(&config_path)?,
+        };
+        let Some(Value::Object(mut config)) = config else {
             return Ok(defaults);
         };
         // Older checkpoints may store generation parameters in the text config.
@@ -156,21 +160,21 @@ mod tests {
     fn model_sampling_defaults_use_optional_fields_and_validate_values() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("generation_config.json");
-        let defaults = sampling_defaults(dir.path())?;
+        let defaults = sampling_defaults(dir.path(), None)?;
         assert_eq!(defaults.top_k, 0);
         assert_eq!(defaults.temperature, 1.);
         std::fs::write(
             dir.path().join("config.json"),
             r#"{"temperature":0.7,"text_config":{"temperature":0.8,"top_k":10}}"#,
         )?;
-        let legacy = sampling_defaults(dir.path())?;
+        let legacy = sampling_defaults(dir.path(), None)?;
         assert_eq!(legacy.temperature, 0.7);
         assert_eq!(legacy.top_k, 10);
         std::fs::write(
             &path,
             r#"{"temperature":0.6,"top_k":20,"top_p":0.95,"min_p":null,"repetition_penalty":1.1,"presence_penalty":0.3,"frequency_penalty":0.2,"eos_token_id":[2,3]}"#,
         )?;
-        let sampling = sampling_defaults(dir.path())?;
+        let sampling = sampling_defaults(dir.path(), None)?;
         assert_eq!(sampling.temperature, 0.6);
         assert_eq!(sampling.top_k, 20);
         assert_eq!(sampling.top_p, 0.95);
@@ -181,12 +185,12 @@ mod tests {
         assert_eq!(eos_tokens(dir.path(), &[1], 4)?, [1, 2, 3]);
 
         std::fs::write(&path, r#"{"top_k":-1}"#)?;
-        let unbounded = sampling_defaults(dir.path())?;
+        let unbounded = sampling_defaults(dir.path(), None)?;
         assert_eq!(unbounded.top_k, 0);
         assert_eq!(unbounded.temperature, 1.);
         for invalid in [r#"{"top_k":-2}"#, r#"{"temperature":-1}"#, "[]"] {
             std::fs::write(&path, invalid)?;
-            assert!(sampling_defaults(dir.path()).is_err());
+            assert!(sampling_defaults(dir.path(), None).is_err());
         }
         Ok(())
     }

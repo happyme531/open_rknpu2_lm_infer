@@ -1,16 +1,25 @@
 //! Compiled model-family entry points. Families may share a decoder architecture.
-use super::{LanguageModel, ModelOptions};
+use super::{
+    LanguageModel, ModelOptions,
+    batch::{BatchConfig, BatchModel},
+};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::Path;
 
-type VisionShapes = fn(&Path, &[usize]) -> Result<Vec<super::LinearShape>>;
+type BatchLoad = fn(ModelOptions, BatchConfig, Value) -> Result<Box<dyn BatchModel>>;
+
+pub(super) struct Decoder {
+    pub load: fn(ModelOptions, Value) -> Result<Box<dyn LanguageModel>>,
+    pub batch: Option<BatchLoad>,
+    pub speculative: bool,
+    pub supports_streaming: fn(&Value) -> bool,
+}
 
 pub(super) struct Family {
     name: &'static str,
     model_types: &'static [&'static str],
-    pub load: fn(ModelOptions) -> Result<Box<dyn LanguageModel>>,
-    pub vision_shapes: Option<VisionShapes>,
+    pub decoder: &'static Decoder,
 }
 
 #[cfg(any(
@@ -18,62 +27,94 @@ pub(super) struct Family {
     feature = "model-llama",
     feature = "model-granite"
 ))]
-fn dense(options: ModelOptions) -> Result<Box<dyn LanguageModel>> {
-    Ok(Box::new(super::dense::Dense::load(options)?))
-}
+const DENSE: Decoder = Decoder {
+    load: |options, root| {
+        Ok(Box::new(super::dense::Dense::load_mode(
+            options, None, root,
+        )?))
+    },
+    batch: Some(|options, batch, root| {
+        Ok(Box::new(super::dense::Dense::load_mode(
+            options,
+            Some(batch),
+            root,
+        )?))
+    }),
+    speculative: false,
+    supports_streaming: |_| false,
+};
 
 #[cfg(any(feature = "model-qwen35", feature = "model-minicpmv47"))]
-fn qwen35(options: ModelOptions) -> Result<Box<dyn LanguageModel>> {
-    Ok(Box::new(super::qwen35::Qwen35::load(options)?))
-}
+const QWEN35: Decoder = Decoder {
+    load: |options, root| {
+        Ok(Box::new(super::qwen35::Qwen35::load_from_config(
+            options, root,
+        )?))
+    },
+    batch: Some(|options, batch, root| {
+        Ok(Box::new(super::qwen35::Qwen35::load_batch(
+            options, batch, root,
+        )?))
+    }),
+    speculative: true,
+    supports_streaming: |root| {
+        matches!(
+            root["model_type"].as_str(),
+            Some("qwen3_5_moe" | "qwen3_5_moe_text")
+        ) || root["text_config"]["num_experts"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    },
+};
 
 #[cfg(feature = "model-ling3tiny")]
-fn ling3tiny(options: ModelOptions) -> Result<Box<dyn LanguageModel>> {
-    Ok(Box::new(super::ling3tiny::Ling3Tiny::load(options)?))
-}
+const LING3TINY: Decoder = Decoder {
+    load: |options, root| {
+        Ok(Box::new(super::ling3tiny::Ling3Tiny::load_from_config(
+            options, root,
+        )?))
+    },
+    batch: None,
+    speculative: false,
+    supports_streaming: |_| true,
+};
 
 const FAMILIES: &[Family] = &[
     #[cfg(feature = "model-qwen3")]
     Family {
         name: "qwen3",
         model_types: &["qwen3"],
-        load: dense,
-        vision_shapes: None,
+        decoder: &DENSE,
     },
     #[cfg(feature = "model-llama")]
     Family {
         name: "llama",
         model_types: &["llama"],
-        load: dense,
-        vision_shapes: None,
+        decoder: &DENSE,
     },
     #[cfg(feature = "model-granite")]
     Family {
         name: "granite",
         model_types: &["granite"],
-        load: dense,
-        vision_shapes: None,
+        decoder: &DENSE,
     },
     #[cfg(feature = "model-qwen35")]
     Family {
         name: "qwen35",
         model_types: &["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"],
-        load: qwen35,
-        vision_shapes: Some(super::qwen35::vision::tuning_shapes),
+        decoder: &QWEN35,
     },
     #[cfg(feature = "model-minicpmv47")]
     Family {
         name: "minicpmv47",
         model_types: &["minicpmv4_7"],
-        load: qwen35,
-        vision_shapes: Some(super::qwen35::vision::minicpmv47_shapes),
+        decoder: &QWEN35,
     },
     #[cfg(feature = "model-ling3tiny")]
     Family {
         name: "ling3tiny",
         model_types: &["bailing_hybrid"],
-        load: ling3tiny,
-        vision_shapes: None,
+        decoder: &LING3TINY,
     },
 ];
 
@@ -98,9 +139,13 @@ pub(super) fn require(config: &Value) -> Result<&'static Family> {
 
 /// Reject excluded families before tokenizers, weights or device initialization.
 pub fn ensure_enabled(path: &Path) -> Result<()> {
-    let config = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
+    enabled_config(path).map(|_| ())
+}
+
+pub(crate) fn enabled_config(path: &Path) -> Result<Value> {
+    let config = super::read_config(path)?;
     require(&config)?;
-    Ok(())
+    Ok(config)
 }
 
 #[cfg(test)]

@@ -425,41 +425,31 @@ pub(super) fn memory_stats(
     stats
 }
 
-pub fn load(mut options: ModelOptions, config: BatchConfig) -> Result<Box<dyn BatchModel>> {
+pub fn load(options: ModelOptions, config: BatchConfig) -> Result<Box<dyn BatchModel>> {
+    let root = super::read_config(&options.path)?;
+    load_from_config(options, config, root)
+}
+
+pub(crate) fn load_from_config(
+    mut options: ModelOptions,
+    config: BatchConfig,
+    raw: Value,
+) -> Result<Box<dyn BatchModel>> {
     config.validate(&options)?;
-    let raw: Value = serde_json::from_slice(&std::fs::read(options.path.join("config.json"))?)?;
-    super::registry::require(&raw)?;
+    let decoder = super::registry::require(&raw)?.decoder;
+    let load = decoder.batch.with_context(|| {
+        format!(
+            "batch mode is unavailable for model type {}",
+            raw["model_type"]
+        )
+    })?;
     ensure!(
         options.experts.storage != super::experts::Storage::Stream
-            || matches!(
-                raw["model_type"].as_str(),
-                Some("qwen3_5_moe" | "qwen3_5_moe_text" | "minicpmv4_7")
-            ),
+            || (decoder.supports_streaming)(&raw),
         "expert streaming requires a supported MoE checkpoint"
     );
     npu::configure_cpu(&mut options)?;
-    match raw["model_type"].as_str() {
-        #[cfg(any(
-            feature = "model-qwen3",
-            feature = "model-llama",
-            feature = "model-granite"
-        ))]
-        Some("qwen3" | "llama" | "granite") => {
-            Ok(Box::new(super::dense::Dense::load_batch(options, config)?))
-        }
-        #[cfg(feature = "model-qwen35")]
-        Some("qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text") => Ok(Box::new(
-            super::qwen35::Qwen35::load_batch(options, config)?,
-        )),
-        #[cfg(feature = "model-minicpmv47")]
-        Some("minicpmv4_7") => Ok(Box::new(super::qwen35::Qwen35::load_batch(
-            options, config,
-        )?)),
-        _ => anyhow::bail!(
-            "batch mode is unavailable for model type {}",
-            raw["model_type"]
-        ),
-    }
+    load(options, config, raw)
 }
 
 pub(super) fn report(model: &dyn BatchModel) -> Result<()> {

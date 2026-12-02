@@ -60,7 +60,7 @@ fn flag(config: &Value, name: &str, default: bool) -> Result<bool> {
 impl Config {
     pub fn parse(root: &Value) -> Result<Self> {
         let nested = match root["model_type"].as_str() {
-            Some("qwen3_5" | "qwen3_5_moe" | "minicpmv4_7") => true,
+            Some(kind) if crate::vision::VisionFamily::from_wrapper(kind).is_some() => true,
             Some("qwen3_5_text" | "qwen3_5_moe_text") => false,
             other => anyhow::bail!("expected Qwen3.5/MiniCPM-V 4.7 configuration, got {other:?}"),
         };
@@ -224,6 +224,7 @@ impl Config {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "model-minicpmv47")]
     #[test]
     fn minicpmv47_hybrid_moe_configuration() {
         let raw = serde_json::from_str(include_str!(

@@ -2,21 +2,50 @@
 use anyhow::{Result, ensure};
 use std::sync::Arc;
 pub mod math;
-pub(crate) mod minicpmv47;
+#[cfg(feature = "model-minicpmv47")]
+mod minicpmv47;
 mod processor;
+mod prompt;
+mod qwen35;
 mod resize;
 pub use processor::data_url;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisionFamily {
+    Qwen35,
+    #[cfg(feature = "model-minicpmv47")]
+    MiniCpmV47,
+}
+impl VisionFamily {
+    pub(crate) fn from_config(root: &serde_json::Value) -> Option<Self> {
+        if !root["vision_config"].is_object() {
+            return None;
+        }
+        Self::from_wrapper(root["model_type"].as_str()?)
+    }
+
+    pub(crate) fn from_wrapper(kind: &str) -> Option<Self> {
+        match kind {
+            "qwen3_5" | "qwen3_5_moe" => Some(Self::Qwen35),
+            #[cfg(feature = "model-minicpmv47")]
+            "minicpmv4_7" => Some(Self::MiniCpmV47),
+            _ => None,
+        }
+    }
+}
 
 pub const MAX_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
+#[cfg(feature = "model-minicpmv47")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownsampleMode {
     X16,
     X4,
 }
 
+#[cfg(feature = "model-minicpmv47")]
 impl DownsampleMode {
     pub(crate) fn from_config(root: &serde_json::Value) -> Result<Self> {
         match root["downsample_mode"].as_str().unwrap_or("16x") {
@@ -43,6 +72,7 @@ impl DownsampleMode {
     }
 }
 
+#[cfg(feature = "model-minicpmv47")]
 #[derive(Debug, Clone)]
 pub struct CropPatches {
     pub grid_hw: [usize; 2],
@@ -55,6 +85,7 @@ pub enum PreparedImageData {
         grid: [usize; 3],
         patches: Arc<[f32]>,
     },
+    #[cfg(feature = "model-minicpmv47")]
     MiniCpmV47 {
         crops: Vec<CropPatches>,
         slice_grid: Option<[usize; 2]>,
@@ -94,6 +125,7 @@ impl PreparedImage {
                 ensure!(*t == 1, "invalid image frame count");
                 check([*h, *w], 2, 1536, patches)?;
             }
+            #[cfg(feature = "model-minicpmv47")]
             PreparedImageData::MiniCpmV47 {
                 crops,
                 slice_grid,
@@ -132,6 +164,7 @@ impl PreparedImage {
             PreparedImageData::Qwen35 {
                 grid: [_, h, w], ..
             } => h * w / 4,
+            #[cfg(feature = "model-minicpmv47")]
             PreparedImageData::MiniCpmV47 { output_factor, .. } => {
                 self.patch_rows() / output_factor.pow(2)
             }
@@ -143,8 +176,35 @@ impl PreparedImage {
             PreparedImageData::Qwen35 {
                 grid: [_, h, w], ..
             } => h * w,
+            #[cfg(feature = "model-minicpmv47")]
             PreparedImageData::MiniCpmV47 { crops, .. } => {
                 crops.iter().map(|c| c.grid_hw[0] * c.grid_hw[1]).sum()
+            }
+        }
+    }
+
+    /// Patch grids in encoding order, thumbnail first for sliced images.
+    pub fn grids(&self) -> Vec<[usize; 2]> {
+        match &self.data {
+            PreparedImageData::Qwen35 {
+                grid: [_, h, w], ..
+            } => vec![[*h, *w]],
+            #[cfg(feature = "model-minicpmv47")]
+            PreparedImageData::MiniCpmV47 { crops, .. } => {
+                crops.iter().map(|c| c.grid_hw).collect()
+            }
+        }
+    }
+
+    pub fn pixel_size(&self) -> [usize; 2] {
+        match &self.data {
+            PreparedImageData::Qwen35 {
+                grid: [_, h, w], ..
+            } => [w * 16, h * 16],
+            #[cfg(feature = "model-minicpmv47")]
+            PreparedImageData::MiniCpmV47 { crops, .. } => {
+                let [h, w] = crops[0].grid_hw;
+                [w * 14, h * 14]
             }
         }
     }
@@ -152,7 +212,8 @@ impl PreparedImage {
     pub fn qwen35(&self) -> Result<([usize; 3], &[f32])> {
         match &self.data {
             PreparedImageData::Qwen35 { grid, patches } => Ok((*grid, patches)),
-            _ => anyhow::bail!("expected Qwen3.5 image patches"),
+            #[cfg(feature = "model-minicpmv47")]
+            PreparedImageData::MiniCpmV47 { .. } => anyhow::bail!("expected Qwen3.5 image patches"),
         }
     }
 }
@@ -163,17 +224,15 @@ pub struct ImageProcessor {
     pub vision_start: u32,
     pub vision_end: u32,
     pub video_token: u32,
-    pub(crate) layout: ProcessorLayout,
+    layout: VisionLayout,
     mean: [f32; 3],
     std: [f32; 3],
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum ProcessorLayout {
-    Qwen35 {
-        min_pixels: usize,
-        max_pixels: usize,
-    },
+enum VisionLayout {
+    Qwen35(qwen35::Processor),
+    #[cfg(feature = "model-minicpmv47")]
     MiniCpmV47(minicpmv47::Processor),
 }
 

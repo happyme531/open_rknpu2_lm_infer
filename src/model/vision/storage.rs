@@ -12,7 +12,9 @@ use std::borrow::Cow;
 
 pub(super) trait Element: Copy + Default + Send + Sync {
     type Rotary;
+    #[cfg(feature = "model-minicpmv47")]
     fn from_f32(value: f32) -> Self;
+    #[cfg(feature = "model-minicpmv47")]
     fn to_f32(self) -> f32;
     fn input(values: &[f32]) -> Cow<'_, [Self]>;
     fn output(values: Vec<Self>) -> Vec<f32>;
@@ -48,9 +50,11 @@ pub(super) trait Element: Copy + Default + Send + Sync {
 
 impl Element for u16 {
     type Rotary = vision_half::Rotary;
+    #[cfg(feature = "model-minicpmv47")]
     fn from_f32(value: f32) -> Self {
         half::f16::from_f32(value).to_bits()
     }
+    #[cfg(feature = "model-minicpmv47")]
     fn to_f32(self) -> f32 {
         half::f16::from_bits(self).to_f32()
     }
@@ -115,9 +119,11 @@ pub(super) struct FloatRotary {
 }
 impl Element for f32 {
     type Rotary = FloatRotary;
+    #[cfg(feature = "model-minicpmv47")]
     fn from_f32(value: f32) -> Self {
         value
     }
+    #[cfg(feature = "model-minicpmv47")]
     fn to_f32(self) -> f32 {
         self
     }

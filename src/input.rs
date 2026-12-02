@@ -1,6 +1,6 @@
 //! Prepared multimodal input. KV rows, RoPE coordinates and image identities
 //! are distinct; NPU batch padding is never represented here.
-use crate::vision::{ImageProcessor, MAX_IMAGES, PreparedImage, ProcessorLayout};
+use crate::vision::{ImageProcessor, MAX_IMAGES, PreparedImage};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::sync::Arc;
@@ -62,77 +62,7 @@ impl PreparedInput {
         processor: &ImageProcessor,
         user_starts: &[usize],
     ) -> Result<Self> {
-        ensure!(images.len() <= MAX_IMAGES, "too many prepared images");
-        let mut result = Self::text(Vec::new());
-        let mut images = images.into_iter().enumerate();
-        let mut boundaries = user_starts.iter().copied().peekable();
-        let mut pos = 0;
-        for (i, &token) in tokens.iter().enumerate() {
-            while boundaries.next_if_eq(&i).is_some() {
-                result.user_starts.push(result.tokens.len());
-            }
-            ensure!(
-                token != processor.video_token,
-                "video inputs are unsupported"
-            );
-            if token != processor.image_token {
-                result.tokens.push(token);
-                result.positions.push([pos; 3]);
-                pos += 1;
-                continue;
-            }
-            let (local_id, image) = images
-                .next()
-                .context("image placeholder has no image content")?;
-            image.validate()?;
-            let image_index = result
-                .images
-                .iter()
-                .position(|other| other.identity == image.identity)
-                .unwrap_or_else(|| {
-                    let index = result.images.len();
-                    result.images.push(image.clone());
-                    index
-                });
-            if let ProcessorLayout::MiniCpmV47(p) = &processor.layout {
-                p.expand_image(&mut result, processor, local_id, image_index)?;
-                continue;
-            }
-            ensure!(
-                i > 0
-                    && tokens[i - 1] == processor.vision_start
-                    && tokens.get(i + 1) == Some(&processor.vision_end),
-                "invalid image placeholder; use image content parts"
-            );
-            let ([_, h, w], _) = image.qwen35()?;
-            let (h, w) = (h / 2, w / 2);
-            result.image_spans.push(VisualSpan {
-                start: result.tokens.len(),
-                image_index,
-                feature_offset: 0,
-                tokens: h * w,
-            });
-            for y in 0..h {
-                for x in 0..w {
-                    result.tokens.push(token);
-                    result.positions.push([pos, pos + y, pos + x]);
-                }
-            }
-            pos += h.max(w);
-        }
-        while boundaries.next_if_eq(&tokens.len()).is_some() {
-            result.user_starts.push(result.tokens.len());
-        }
-        ensure!(
-            images.next().is_none(),
-            "chat template did not render every image"
-        );
-        if let ProcessorLayout::MiniCpmV47(p) = &processor.layout {
-            p.canvas_positions(&mut result, processor);
-        } else {
-            result.next_position = pos;
-        }
-        Ok(result)
+        processor.expand_prompt(tokens, images, user_starts)
     }
 
     pub fn validate(&self) -> Result<()> {

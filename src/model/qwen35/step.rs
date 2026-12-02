@@ -54,7 +54,8 @@ impl BatchState for SeqState {
 impl BatchBackend for Qwen35 {
     fn vision_geometry(&self) -> Option<(usize, usize)> {
         let c = &self.weights.config;
-        self.supports_vision
+        self.vision_config
+            .is_some()
             .then_some((c.hidden_size, c.max_position_embeddings))
     }
     fn image_features(
@@ -110,7 +111,7 @@ impl BatchBackend for Qwen35 {
             &self.backends,
         );
         stats["vision"] = serde_json::json!({
-            "enabled": self.supports_vision,
+            "enabled": self.vision_config.is_some(),
             "iommu_live_bytes": self.vision.as_ref().map(|v| v.device().domain_live_bytes()),
             "encoder_calls": self.vision.as_ref().map_or(0, |v| v.calls),
             "cache_hits": self.vision.as_ref().map_or(0, |v| v.hits),

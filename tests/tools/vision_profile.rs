@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use open_rknpu2_lm_infer::{
     cli::ModelArgs,
-    model::{checkpoint::TensorStore, qwen35::vision::Encoder},
+    model::{checkpoint::TensorStore, vision::Encoder},
     npu,
     validation::BoardLock,
     vision,
@@ -79,8 +79,13 @@ fn main() -> Result<()> {
     for x in reference.iter() {
         f.write_all(&x.to_le_bytes())?;
     }
+    let grids = image.grids();
+    let frame_grid = match grids.as_slice() {
+        [[h, w]] => Some([1, *h, *w]),
+        _ => None,
+    };
     let report = serde_json::json!({
-        "image": args.image, "grid": image.qwen35()?.0, "visual_tokens": image.tokens(),
+        "image": args.image, "grid": frame_grid, "grid_hw": grids, "visual_tokens": image.tokens(),
         "cold_ms": cold_ms, "warmup": args.warmup, "samples": samples,
         "cpu_mask": options.cpu_mask, "threads": options.threads,
         "npu_mask": options.npu_mask, "feature_cache_hits": encoder.hits,

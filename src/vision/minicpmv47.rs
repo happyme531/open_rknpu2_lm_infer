@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use image::RgbImage;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use tokenizers::Tokenizer;
 
 const PATCH: usize = 14;
 
@@ -24,16 +24,18 @@ pub(crate) struct Processor {
 }
 
 impl Processor {
-    pub(super) fn load(path: &Path, root: &Value, config: &Value) -> Result<Self> {
+    pub(super) fn load(
+        root: &Value,
+        config: &Value,
+        tokens: Option<(&Tokenizer, &Value)>,
+    ) -> Result<Self> {
         ensure!(
             root["vision_config"]["patch_size"] == PATCH
                 && root["mrope_mode"].as_str().unwrap_or("canvas") == "canvas",
             "unsupported MiniCPM-V vision patch geometry or RoPE mode"
         );
         let downsample = DownsampleMode::from_config(root)?;
-        let image_ids = if config["use_image_id"].as_bool().unwrap_or(true) {
-            let tc: Value =
-                serde_json::from_slice(&std::fs::read(path.join("tokenizer_config.json"))?)?;
+        let image_ids = if let Some((tokenizer, tc)) = tokens {
             let lookup = |key, default| {
                 tc[key]
                     .as_str()
@@ -42,8 +44,6 @@ impl Processor {
             };
             let start = lookup("image_id_start_token", "<image_id>");
             let end = lookup("image_id_end_token", "</image_id>");
-            let tokenizer = tokenizers::Tokenizer::from_file(path.join("tokenizer.json"))
-                .map_err(|e| anyhow!("load image ID tokenizer: {e}"))?;
             Some(
                 (0..MAX_IMAGES)
                     .map(|i| {
@@ -78,6 +78,11 @@ impl Processor {
             newline: id("newline_id")?,
             image_ids,
         })
+    }
+
+    pub(super) fn preset_rows(&self) -> Vec<usize> {
+        let m = 32usize.div_ceil(self.output_factor) * self.output_factor;
+        vec![m * m, 3 * m * m]
     }
 
     pub(super) fn prepare(

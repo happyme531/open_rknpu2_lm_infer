@@ -139,7 +139,8 @@ fn pooled_prefix_logits_match_identical_cold_steps() -> Result<()> {
         {
             let mut options = options;
             npu::configure_cpu(&mut options)?;
-            let mut model = crate::model::qwen35::Qwen35::load_batch(options, config)?;
+            let root = super::super::read_config(&options.path)?;
+            let mut model = crate::model::qwen35::Qwen35::load_batch(options, config, root)?;
             model.use_cpu_gdn_for_test();
             Box::new(model)
         }

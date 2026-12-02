@@ -74,24 +74,17 @@ fn text_profiles(options: ModelOptions, mut batches: Vec<usize>) -> Result<Value
 }
 
 fn vision_profiles(mut options: ModelOptions, images: Vec<PathBuf>) -> Result<Value> {
-    crate::model::ensure_enabled(&options.path)?;
-    let processor =
-        ImageProcessor::load(&options.path)?.context("model has no supported vision encoder")?;
+    let root = crate::model::enabled_config(&options.path)?;
+    let processor = ImageProcessor::from_config(&options.path, &root, None)?
+        .context("model has no supported vision encoder")?;
     let mut inputs = Vec::new();
     let mut rows = Vec::new();
     for path in images {
         let image = processor
             .prepare(&std::fs::read(&path).with_context(|| format!("read {}", path.display()))?)?;
         let m = image.patch_rows();
-        let (width, height, grids) = match &image.data {
-            crate::vision::PreparedImageData::Qwen35 {
-                grid: [_, h, w], ..
-            } => (w * 16, h * 16, vec![[*h, *w]]),
-            crate::vision::PreparedImageData::MiniCpmV47 { crops, .. } => {
-                let [h, w] = crops[0].grid_hw;
-                (w * 14, h * 14, crops.iter().map(|c| c.grid_hw).collect())
-            }
-        };
+        let [width, height] = image.pixel_size();
+        let grids = image.grids();
         eprintln!(
             "Vision input {}: {width}x{height}, {m} patches across {} crops, {} image tokens",
             path.display(),
@@ -103,25 +96,12 @@ fn vision_profiles(mut options: ModelOptions, images: Vec<PathBuf>) -> Result<Va
         rows.push(m);
     }
     if rows.is_empty() {
-        let root: Value =
-            serde_json::from_slice(&std::fs::read(options.path.join("config.json"))?)?;
-        if root["model_type"] == "minicpmv4_7" {
-            let factor = crate::vision::DownsampleMode::from_config(&root)?.output_factor(&root)?;
-            let m = 32usize.div_ceil(factor) * factor;
-            rows = vec![m * m, 3 * m * m];
-            eprintln!(
-                "Vision input presets: one or three {m}x{m} patch grids; use --image PATH for your inputs"
-            );
-        } else {
-            eprintln!(
-                "Vision input presets: 256x256, 384x256, 512x512; use --image PATH for your inputs"
-            );
-            rows = vec![256, 384, 1024];
-        }
+        rows = processor.preset_rows();
+        eprintln!("Vision patch row presets: {rows:?}; use --image PATH for your inputs");
     }
     rows.sort_unstable();
     rows.dedup();
-    let shapes = crate::model::vision_tuning_shapes(&options.path, &rows)?;
+    let shapes = crate::model::vision_shapes_from_config(&root, &rows)?;
     npu::configure_cpu(&mut options)?;
     eprintln!(
         "Tuning ViT {}: {} shapes; cache={}",

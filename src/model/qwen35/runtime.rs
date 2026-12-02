@@ -83,8 +83,8 @@ pub struct Qwen35 {
     pub(super) head_ms: f64,
     pub(super) phases: Timings,
     pub(super) mtp_available: bool,
-    pub(super) supports_vision: bool,
-    pub(super) vision: Option<super::vision::Encoder>,
+    pub(super) vision_config: Option<serde_json::Value>,
+    pub(super) vision: Option<crate::model::vision::Encoder>,
     pub(super) round: Option<super::transaction::Round>,
     pub(super) mtp: Option<super::mtp::Predictor>,
     pub(super) features: super::features::Features,
@@ -127,12 +127,20 @@ impl Qwen35 {
     }
 
     pub fn load(options: ModelOptions) -> Result<Self> {
+        let root = crate::model::read_config(&options.path)?;
+        Self::load_from_config(options, root)
+    }
+
+    pub(in crate::model) fn load_from_config(
+        options: ModelOptions,
+        root: serde_json::Value,
+    ) -> Result<Self> {
         ensure!(
             (1..=2).contains(&options.prefill_ubatches),
             "prefill-ubatches must be 1 or 2"
         );
         options.validate_speculation()?;
-        let mut model = super::load::load(options, None)?;
+        let mut model = super::load::load(options, None, root)?;
         if matches!(
             model.options.speculation.kind,
             crate::model::SpeculativeType::DraftDflash | crate::model::SpeculativeType::DraftDspark
@@ -153,8 +161,9 @@ impl Qwen35 {
     pub(in crate::model) fn load_batch(
         options: ModelOptions,
         config: crate::model::batch::BatchConfig,
+        root: serde_json::Value,
     ) -> Result<Self> {
-        let mut model = super::load::load(options, Some(config))?;
+        let mut model = super::load::load(options, Some(config), root)?;
         crate::model::batch::prepare(config, &model.backends, model.weights.head.backend())?;
         if !model.weights.trace.enabled() {
             let buckets = config.decoder_buckets();

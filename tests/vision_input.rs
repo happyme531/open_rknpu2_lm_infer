@@ -193,6 +193,7 @@ fn vision_math_matches_pinned_transformers() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "model-minicpmv47")]
 #[test]
 fn minicpmv47_matches_pinned_pil_and_canvas_reference() -> Result<()> {
     use sha2::{Digest, Sha256};

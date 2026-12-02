@@ -1,5 +1,5 @@
 use super::runtime::Qwen35;
-use super::vision::Encoder;
+use crate::model::vision::Encoder;
 use crate::model::{LanguageModel, PreparedPrefill};
 use anyhow::Context;
 use anyhow::{Result, ensure};
@@ -17,10 +17,10 @@ impl Qwen35 {
         image: &crate::vision::PreparedImage,
         cancel: &AtomicBool,
     ) -> Result<std::sync::Arc<[f32]>> {
-        ensure!(
-            self.supports_vision,
-            "this checkpoint does not contain a supported image encoder"
-        );
+        let root = self
+            .vision_config
+            .as_ref()
+            .context("this checkpoint does not contain a supported image encoder")?;
         if self.vision.is_none() {
             let domain = 14u32
                 .checked_sub(self.backends.len() as u32)
@@ -44,6 +44,7 @@ impl Qwen35 {
                 "vision IOMMU domain {domain} is already in use"
             );
             self.vision = Some(Encoder::load_cancellable(
+                root,
                 &self.options,
                 &self.loader.store,
                 domain,

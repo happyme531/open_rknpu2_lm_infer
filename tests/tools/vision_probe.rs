@@ -4,7 +4,7 @@ use clap::{ArgGroup, Parser};
 use open_rknpu2_lm_infer::{
     cli::ModelArgs,
     engine::Prompt,
-    model::{self, checkpoint::TensorStore, qwen35::vision::Encoder},
+    model::{self, checkpoint::TensorStore, vision::Encoder},
     text::TextCodec,
     validation::BoardLock,
     vision,
@@ -50,6 +50,7 @@ fn main() -> Result<()> {
                 dump(args.output.join("patches.f32"), patches)?;
                 serde_json::json!({"grid": grid})
             }
+            #[cfg(feature = "model-minicpmv47")]
             vision::PreparedImageData::MiniCpmV47 {
                 crops, slice_grid, ..
             } => {

@@ -61,7 +61,12 @@ pub struct Ling3Tiny {
 }
 impl Ling3Tiny {
     pub fn load(options: ModelOptions) -> Result<Self> {
-        load::load(options)
+        let root = super::read_config(&options.path)?;
+        Self::load_from_config(options, root)
+    }
+
+    pub(super) fn load_from_config(options: ModelOptions, root: serde_json::Value) -> Result<Self> {
+        load::load(options, root)
     }
     fn check_input(&self, tokens: &[u32]) -> Result<()> {
         ensure!(

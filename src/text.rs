@@ -341,6 +341,10 @@ fn template_tojson(
 
 impl TextCodec {
     pub fn load(path: &Path) -> Result<Self> {
+        let root: Value = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
+        Self::from_config(path, &root)
+    }
+    pub(crate) fn from_config(path: &Path, root: &Value) -> Result<Self> {
         let tokenizer = Tokenizer::from_file(path.join("tokenizer.json"))
             .map_err(|e| anyhow!("load tokenizer: {e}"))?;
         let config: Value =
@@ -354,13 +358,15 @@ impl TextCodec {
                 .context("checkpoint needs chat_template.jinja or a tokenizer_config.json chat_template string")?
                 .to_owned()
         };
+        let images =
+            crate::vision::ImageProcessor::from_config(path, root, Some((&tokenizer, &config)))?;
         let delimiters = ChatDelimiters::for_template(&tokenizer, &template)?;
         Ok(Self {
             tokenizer,
             template,
             eos_token: config["eos_token"].clone(),
             bos_token: config["bos_token"].clone(),
-            images: crate::vision::ImageProcessor::load(path)?,
+            images,
             delimiters,
         })
     }

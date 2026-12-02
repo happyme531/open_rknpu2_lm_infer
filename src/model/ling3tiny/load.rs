@@ -59,9 +59,8 @@ impl Loader<'_> {
     }
 }
 
-pub(super) fn load(options: ModelOptions) -> Result<Ling3Tiny> {
+pub(super) fn load(options: ModelOptions, raw: serde_json::Value) -> Result<Ling3Tiny> {
     let start = Instant::now();
-    let raw = serde_json::from_slice(&std::fs::read(options.path.join("config.json"))?)?;
     let config = Config::parse(&raw)?;
     ensure!(
         options.prefill_ubatches == 1,

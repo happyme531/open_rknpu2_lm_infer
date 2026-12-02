@@ -91,9 +91,10 @@ impl Engine {
     ) -> Result<Self> {
         config.validate(&options)?;
         options.tune_search = false;
-        crate::model::ensure_enabled(&options.path)?;
-        let sampling_defaults = crate::model::metadata::sampling_defaults(&options.path)?;
-        let codec = Arc::new(TextCodec::load(&options.path)?);
+        let root = crate::model::enabled_config(&options.path)?;
+        let sampling_defaults =
+            crate::model::metadata::sampling_defaults(&options.path, Some(&root))?;
+        let codec = Arc::new(TextCodec::from_config(&options.path, &root)?);
         let worker_codec = codec.clone();
         let (tx, rx) = mpsc::unbounded_channel();
         let wake = Arc::new(Notify::new());
@@ -112,7 +113,7 @@ impl Engine {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_time()
                         .build()?;
-                    let model = batch::load(options, config)?;
+                    let model = batch::load_from_config(options, config, root)?;
                     Ok((runtime, model))
                 })();
                 let (runtime, model) = match loaded {

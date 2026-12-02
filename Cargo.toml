@@ -13,8 +13,9 @@ all-models = ["model-qwen3", "model-llama", "model-granite", "model-qwen35", "mo
 model-qwen3 = []
 model-llama = []
 model-granite = []
-model-qwen35 = []
-model-minicpmv47 = []
+vision-encoder = []
+model-qwen35 = ["vision-encoder"]
+model-minicpmv47 = ["vision-encoder"]
 model-ling3tiny = []
 
 [[example]]
@@ -93,13 +94,13 @@ test = false
 
 [[example]]
 name = "vision_probe"
-required-features = ["model-qwen35"]
+required-features = ["vision-encoder"]
 path = "tests/tools/vision_probe.rs"
 test = false
 
 [[example]]
 name = "vision_profile"
-required-features = ["model-qwen35"]
+required-features = ["vision-encoder"]
 path = "tests/tools/vision_profile.rs"
 test = false
 

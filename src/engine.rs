@@ -106,9 +106,9 @@ impl Engine {
     }
 
     pub fn start_with_cache_prompt(options: ModelOptions, cache_prompt: bool) -> Result<Self> {
-        model::ensure_enabled(&options.path)?;
-        let sampling_defaults = model::metadata::sampling_defaults(&options.path)?;
-        let codec = Arc::new(TextCodec::load(&options.path)?);
+        let root = crate::model::enabled_config(&options.path)?;
+        let sampling_defaults = model::metadata::sampling_defaults(&options.path, Some(&root))?;
+        let codec = Arc::new(TextCodec::from_config(&options.path, &root)?);
         let worker_codec = codec.clone();
         let (sender, mut receiver) = mpsc::channel::<Job>(4);
         let tokens = Arc::new(Mutex::new(ServingTokens::default()));
@@ -137,7 +137,7 @@ impl Engine {
                     let mut options = options;
                     options.tune_search = false;
                     let tune_cache = options.tune.then(|| options.tune_cache.clone());
-                    let mut model = model::load(options)?;
+                    let mut model = model::load_from_config(options, root)?;
                     model.prepare(chunk)?;
                     if let Some(path) = tune_cache {
                         let stats = model.stats();

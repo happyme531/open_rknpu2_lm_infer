@@ -112,22 +112,21 @@ pub struct Dense {
 
 impl Dense {
     pub fn load(options: ModelOptions) -> Result<Self> {
-        Self::load_mode(options, None)
+        let root = super::read_config(&options.path)?;
+        Self::load_mode(options, None, root)
     }
 
-    pub(super) fn load_batch(options: ModelOptions, config: BatchConfig) -> Result<Self> {
-        Self::load_mode(options, Some(config))
-    }
-
-    fn load_mode(options: ModelOptions, batch_config: Option<BatchConfig>) -> Result<Self> {
+    pub(super) fn load_mode(
+        options: ModelOptions,
+        batch_config: Option<BatchConfig>,
+        config: Value,
+    ) -> Result<Self> {
         ensure!(
             (1..=2).contains(&options.prefill_ubatches),
             "prefill-ubatches must be 1 or 2"
         );
         let start = Instant::now();
         let trace = Trace::from_environment()?;
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(options.path.join("config.json"))?)?;
         super::registry::require(&config)?;
         let architecture = config["model_type"]
             .as_str()

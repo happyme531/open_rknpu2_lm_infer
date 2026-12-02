@@ -1,8 +1,8 @@
 //! NaViT SigLIP tower for MiniCPM-V 4.7.
-use super::{Block, Merger, load, storage::Element};
+use super::{Block, Merger, encoder::EncodeContext, load, storage::Element};
 use crate::{
     layers::layer_norm::LayerNorm,
-    model::{ModelOptions, checkpoint::TensorStore, trace::Trace},
+    model::{ModelOptions, checkpoint::TensorStore},
     npu::{Activation, Backend, FloatBackend, FloatLinear, FullAttention},
     vision::{DownsampleMode, PreparedImage, PreparedImageData},
 };
@@ -43,8 +43,7 @@ impl Config {
                     .is_some_and(|a| a.len() == 2 && a.iter().all(|n| *n == 2))
         };
         ensure!(
-            root["model_type"] == "minicpmv4_7"
-                && v["patch_size"] == 14
+            v["patch_size"] == 14
                 && v["num_channels"] == 3
                 && v["hidden_act"] == "gelu_pytorch_tanh"
                 && image_size.is_multiple_of(14)
@@ -71,15 +70,12 @@ impl Config {
     }
 }
 
-#[cfg(feature = "model-minicpmv47")]
-pub(crate) fn tuning_shapes(
-    path: &std::path::Path,
+pub(super) fn tuning_shapes(
+    root: &Value,
     rows: &[usize],
 ) -> Result<Vec<crate::model::LinearShape>> {
     use crate::model::LinearShape;
-    let c = Config::parse(&serde_json::from_slice(&std::fs::read(
-        path.join("config.json"),
-    )?)?)?;
+    let c = Config::parse(root)?;
     let mut shapes = Vec::new();
     let h = c.hidden;
     let f = c.intermediate;
@@ -179,17 +175,18 @@ impl Weights {
         let (backend, floats) = load::float_backend(options, domain)?;
         let (h, f) = (config.hidden, config.intermediate);
         let prefix = "model.vision_tower";
-        let kernel = store.get(&format!("{prefix}.embeddings.patch_embedding.weight"))?;
-        kernel.require_shape(&[h, 3, 14, 14], "MiniCPM-V patch embedding")?;
-        let bias = store.get(&format!("{prefix}.embeddings.patch_embedding.bias"))?;
-        bias.require_shape(&[h], "MiniCPM-V patch bias")?;
-        let patch = floats.load(&kernel.floats()?, &bias.floats()?, PATCH_WIDTH, h)?;
+        let patch = load::projection(
+            store,
+            &floats,
+            &format!("{prefix}.embeddings.patch_embedding"),
+            &[h, 3, 14, 14],
+            Activation::None,
+        )?;
         let position = store.get(&format!("{prefix}.embeddings.position_embedding.weight"))?;
         position.require_shape(&[config.side.pow(2), h], "MiniCPM-V position embedding")?;
         let position = position.floats()?;
         let norm = |p: &str, width| load::norm(store, p, width);
-        let linear =
-            |p: &str, k, n, activation| load::linear(store, &floats, p, k, n, false, activation);
+        let linear = |p: &str, k, n, activation| load::linear(store, &floats, p, k, n, activation);
         let mut blocks = Vec::with_capacity(config.depth);
         for i in 0..config.depth {
             cancelled(cancel)?;
@@ -253,10 +250,9 @@ impl Weights {
     pub(super) fn encode<T: Element>(
         &self,
         image: &PreparedImage,
-        pool: &ThreadPool,
-        cancel: &AtomicBool,
-        trace: &Trace,
+        ctx: &mut EncodeContext<'_>,
     ) -> Result<Vec<T>> {
+        let (pool, cancel, trace) = (ctx.pool, ctx.cancel, ctx.trace);
         let PreparedImageData::MiniCpmV47 {
             crops,
             downsample_mode,
@@ -288,6 +284,7 @@ impl Weights {
             .collect();
         T::linear(&self.patch, &T::input(&patches), &mut hidden, rows)?;
         drop(patches);
+        ctx.stages.mark("patch_linear");
         let pos = position_ids(&shapes, c.side);
         let table = &self.position;
         pool.install(|| {
@@ -301,15 +298,18 @@ impl Weights {
                 });
         });
         T::trace(trace, -1, "vision_patch_position", &hidden)?;
+        ctx.stages.mark("position");
         let max_crop = shapes.iter().map(|[h, w]| h * w).max().unwrap();
         let mut attention = self
             .backend
             .full_attention(c.heads, h / c.heads, max_crop)?;
         let mut work = Scratch::<T>::new(rows, h, c.intermediate, max_crop);
+        ctx.stages.mark("allocation");
         for (index, block) in self.blocks.iter().enumerate() {
             cancelled(Some(cancel))?;
-            work.block(block, &mut hidden, &shapes, &mut attention, pool, cancel)?;
+            work.block(block, &mut hidden, &shapes, &mut attention, ctx)?;
             T::trace(trace, index as i32, "vision_hidden", &hidden)?;
+            ctx.stages.mark("residual2_trace");
             if let Some(window) = &self.window
                 && index == c.insert_layer
             {
@@ -320,6 +320,7 @@ impl Weights {
                 }
                 rows /= 4;
                 T::trace(trace, index as i32, "vision_vit_merger", &hidden)?;
+                ctx.stages.mark("vit_merger");
             }
         }
         drop(attention);
@@ -328,6 +329,7 @@ impl Weights {
         hidden.truncate(rows * h);
         T::trace(trace, -1, "vision_post_layernorm", &hidden)?;
         drop(work);
+        ctx.stages.mark("post_layernorm");
         for (i, merger) in self.mergers.iter().enumerate() {
             cancelled(Some(cancel))?;
             let out = if i + 1 == self.mergers.len() {
@@ -345,6 +347,7 @@ impl Weights {
             T::merger_gelu(pool, &mut temp);
             hidden.resize(rows * out, T::default());
             T::linear(&merger.fc2, &temp, &mut hidden, rows)?;
+            ctx.stages.mark("merger");
             for [height, width] in &mut shapes {
                 *height /= 2;
                 *width /= 2;
@@ -390,9 +393,9 @@ impl<T: Element> Scratch<T> {
         hidden: &mut [T],
         crops: &[[usize; 2]],
         attention: &mut FullAttention,
-        pool: &ThreadPool,
-        cancel: &AtomicBool,
+        ctx: &mut EncodeContext<'_>,
     ) -> Result<()> {
+        let pool = ctx.pool;
         let h = self.width;
         let rows = hidden.len() / h;
         let normalized = &mut self.normalized[..rows * h];
@@ -400,10 +403,12 @@ impl<T: Element> Scratch<T> {
         let qkv = &mut self.qkv[..rows * 3 * h];
         let ff = &mut self.ff[..rows * self.intermediate];
         T::norm(&b.norm1, pool, hidden, normalized)?;
+        ctx.stages.mark("norm1");
         T::linear(&b.qkv, normalized, qkv, rows)?;
+        ctx.stages.mark("qkv_linear");
         let mut offset = 0;
         for &[height, width] in crops {
-            cancelled(Some(cancel))?;
+            cancelled(Some(ctx.cancel))?;
             let n = height * width;
             let size = n * h;
             for (i, row) in qkv[3 * offset..3 * (offset + size)]
@@ -415,6 +420,7 @@ impl<T: Element> Scratch<T> {
                 self.k[r.clone()].copy_from_slice(&row[h..2 * h]);
                 self.v[r].copy_from_slice(&row[2 * h..]);
             }
+            ctx.stages.mark("qkv_split");
             T::attention(
                 attention,
                 &self.q[..size],
@@ -423,13 +429,19 @@ impl<T: Element> Scratch<T> {
                 &mut self.attended[offset..offset + size],
                 n,
             )?;
+            ctx.stages.mark("attention");
             offset += size;
         }
         T::linear(&b.proj, &self.attended[..rows * h], projected, rows)?;
+        ctx.stages.mark("attention_output_linear");
         T::add(pool, hidden, projected)?;
+        ctx.stages.mark("residual1");
         T::norm(&b.norm2, pool, hidden, normalized)?;
+        ctx.stages.mark("norm2");
         T::linear(&b.fc1, normalized, ff, rows)?;
+        ctx.stages.mark("mlp_up_gelu");
         T::linear(&b.fc2, ff, projected, rows)?;
+        ctx.stages.mark("mlp_down_linear");
         T::add(pool, hidden, projected)
     }
 
@@ -545,20 +557,16 @@ fn window_attention<T: Element>(out: &mut [T], qkv: &[T], heads: usize) {
     }
 }
 
-#[cfg(all(test, feature = "model-minicpmv47"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn tuning_shapes_follow_the_window_merger() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let config_path = dir.path().join("config.json");
         let mut root: Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/minicpmv47/config.json"
+            "../../../tests/fixtures/minicpmv47/config.json"
         ))?;
-        let write = |root: &Value| std::fs::write(&config_path, serde_json::to_vec(root).unwrap());
-        write(&root)?;
-        let shapes = tuning_shapes(dir.path(), &[1024, 3072])?;
+        let shapes = tuning_shapes(&root, &[1024, 3072])?;
         for shape in &shapes {
             let expected = match shape.name {
                 "mlp_up" | "vit_merger_up" => Activation::GeluTanh,
@@ -576,8 +584,7 @@ mod tests {
             assert!(has(m / 16, 4608, 2048));
         }
         root["downsample_mode"] = "4x".into();
-        write(&root)?;
-        let shapes = tuning_shapes(dir.path(), &[1024])?;
+        let shapes = tuning_shapes(&root, &[1024])?;
         assert!(!shapes.iter().any(|s| s.name.starts_with("vit_merger")));
         assert!(
             shapes

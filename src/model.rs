@@ -53,6 +53,9 @@ pub use speculation::{SpeculativeConfig, SpeculativeType};
 #[cfg(any(feature = "model-qwen35", feature = "model-minicpmv47"))]
 pub mod qwen35;
 mod registry;
+#[cfg(feature = "vision-encoder")]
+pub mod vision;
+pub(crate) use registry::enabled_config;
 pub use registry::{build_info, ensure_enabled};
 #[allow(
     dead_code,
@@ -70,13 +73,25 @@ pub struct LinearShape {
 }
 
 pub fn vision_tuning_shapes(path: &std::path::Path, rows: &[usize]) -> Result<Vec<LinearShape>> {
-    let config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
-    let family = registry::require(&config)?;
-    let shapes = family
-        .vision_shapes
-        .ok_or_else(|| anyhow::anyhow!("this model family has no supported vision encoder"))?;
-    shapes(path, rows)
+    vision_shapes_from_config(&enabled_config(path)?, rows)
+}
+
+pub(crate) fn read_config(path: &std::path::Path) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&std::fs::read(
+        path.join("config.json"),
+    )?)?)
+}
+
+pub(crate) fn vision_shapes_from_config(
+    root: &serde_json::Value,
+    rows: &[usize],
+) -> Result<Vec<LinearShape>> {
+    #[cfg(feature = "vision-encoder")]
+    if let Some(family) = crate::vision::VisionFamily::from_config(root) {
+        return family.tuning_shapes(root, rows);
+    }
+    let _ = (root, rows);
+    anyhow::bail!("this model family has no supported vision encoder")
 }
 
 /// ViT activation storage and CPU arithmetic. NPU GEMMs remain FP16 in both modes.
@@ -315,7 +330,15 @@ pub trait LanguageModel {
     fn stats(&self) -> serde_json::Value;
 }
 
-pub fn load(mut options: ModelOptions) -> Result<Box<dyn LanguageModel>> {
+pub fn load(options: ModelOptions) -> Result<Box<dyn LanguageModel>> {
+    let config = read_config(&options.path)?;
+    load_from_config(options, config)
+}
+
+pub(crate) fn load_from_config(
+    mut options: ModelOptions,
+    config: serde_json::Value,
+) -> Result<Box<dyn LanguageModel>> {
     anyhow::ensure!(
         options.attention_tile != 128,
         "attention-tile 128 requires parallel inference"
@@ -326,29 +349,18 @@ pub fn load(mut options: ModelOptions) -> Result<Box<dyn LanguageModel>> {
     );
     options.validate_speculation()?;
     let spec = options.speculation.clone();
-    let config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(options.path.join("config.json"))?)?;
     let family = registry::require(&config)?;
     anyhow::ensure!(
         options.experts.storage != experts::Storage::Stream
-            || matches!(
-                config["model_type"].as_str(),
-                Some("qwen3_5_moe" | "qwen3_5_moe_text" | "minicpmv4_7" | "bailing_hybrid")
-            ),
+            || (family.decoder.supports_streaming)(&config),
         "expert streaming requires a MoE checkpoint"
     );
     anyhow::ensure!(
-        spec.window() == 0
-            || matches!(
-                config["model_type"].as_str(),
-                Some(
-                    "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "minicpmv4_7"
-                )
-            ),
+        spec.window() == 0 || family.decoder.speculative,
         "speculative decoding requires a Qwen3.5 or MiniCPM-V 4.7 checkpoint"
     );
     crate::npu::configure_cpu(&mut options)?;
-    let mut model = (family.load)(options)?;
+    let mut model = (family.decoder.load)(options, config)?;
     if spec.kind == SpeculativeType::DraftMtp && spec.window() > 0 {
         model.enable_mtp(spec.window())?;
     }

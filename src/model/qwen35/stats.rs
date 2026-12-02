@@ -66,7 +66,7 @@ impl Qwen35 {
             "mapped_weight_bytes":self.loader.store.mapped_bytes(),
             "attention_backend":"native-npu-gqa-stable-softmax","kv_dtype":"float16",
             "lm_head_weight_bits":self.weights.head.bits(),"lm_head_backend":self.weights.head.bits().map(|b| format!("open-rknpu2-w{b}a8")).unwrap_or_else(|| "cpu-floating".into()),
-            "multimodal_enabled":self.supports_vision,"vision_loaded":vision.0,"vision_iommu_bytes": self.vision.as_ref().map(|v| v.device().domain_live_bytes()),"next_rope_position":self.sequences.single().next_rope_position,
+            "multimodal_enabled":self.vision_config.is_some(),"vision_loaded":vision.0,"vision_iommu_bytes": self.vision.as_ref().map(|v| v.device().domain_live_bytes()),"next_rope_position":self.sequences.single().next_rope_position,
             "vision_encoder_calls":vision.1,"vision_cache_hits":vision.2,
             "vision_dtype":self.options.vision_dtype.as_str(),
             "vision_encoder_ms":vision.3,"vision_feature_cache_bytes":vision.4,
