@@ -1,6 +1,6 @@
 //! Compiled model-family entry points. Families may share a decoder architecture.
 use super::{
-    LanguageModel, ModelOptions,
+    LanguageModel, ModelOptions, SpeculativeType,
     batch::{BatchConfig, BatchModel},
 };
 use anyhow::{Context, Result};
@@ -12,7 +12,7 @@ type BatchLoad = fn(ModelOptions, BatchConfig, Value) -> Result<Box<dyn BatchMod
 pub(super) struct Decoder {
     pub load: fn(ModelOptions, Value) -> Result<Box<dyn LanguageModel>>,
     pub batch: Option<BatchLoad>,
-    pub speculative: bool,
+    pub speculative: &'static [SpeculativeType],
     pub supports_streaming: fn(&Value) -> bool,
 }
 
@@ -40,7 +40,7 @@ const DENSE: Decoder = Decoder {
             root,
         )?))
     }),
-    speculative: false,
+    speculative: &[],
     supports_streaming: |_| false,
 };
 
@@ -56,7 +56,11 @@ const QWEN35: Decoder = Decoder {
             options, batch, root,
         )?))
     }),
-    speculative: true,
+    speculative: &[
+        SpeculativeType::DraftMtp,
+        SpeculativeType::DraftDflash,
+        SpeculativeType::DraftDspark,
+    ],
     supports_streaming: |root| {
         super::qwen35::config::Config::parse(root).is_ok_and(|config| config.moe().is_some())
     },
@@ -70,7 +74,7 @@ const LING3TINY: Decoder = Decoder {
         )?))
     },
     batch: None,
-    speculative: false,
+    speculative: &[],
     supports_streaming: |_| true,
 };
 
@@ -104,7 +108,7 @@ const FAMILIES: &[Family] = &[
         name: "minicpm5-moe",
         model_types: &["minicpm5_moe"],
         decoder: &Decoder {
-            speculative: false,
+            speculative: &[SpeculativeType::DraftDspark],
             ..QWEN35
         },
     },

@@ -286,6 +286,8 @@ EXPERT_STORE=/path/to/expert-store
   --spec-draft-n-max 3 run --conversation --temp 0 -n 128 --stats -p 'Please introduce yourself.'
 ```
 
+MiniCPM5-15B-A2.5B also supports `draft-dspark` with its matching MiniCPM5-15B-A2.5B-DSpark checkpoint. The draft supports up to 7 proposals per round with either resident or streamed experts.
+
 `--spec-draft-n-max` sets the maximum number of proposed tokens per round (default: 3; set to 0 to disable speculative decoding). MTP and DFlash support up to 7, and DSpark up to 15; the value must also be smaller than `--ubatch-size` and comply with the draft checkpoint's limits. `--spec-draft-model` also accepts the aliases `--model-draft` and `-md`. Use `--spec-draft-p-min` to truncate low-confidence proposals, and `--spec-draft-sampling` to select `greedy` (default) or `probabilistic` draft sampling. `run --stats` reports proposed and accepted token counts, along with draft and verification times.
 
 ### Dual Ubatch Prefill Scheduling

@@ -1,6 +1,9 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use serde_json::Value;
 use std::path::Path;
+
+const DSPARK_ARCHITECTURE: &str = "Qwen3DSparkModel";
 
 #[derive(Clone, Deserialize)]
 pub struct DraftConfig {
@@ -34,6 +37,7 @@ pub struct Config {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub num_hidden_layers: usize,
+    pub num_target_layers: Option<usize>,
     pub rms_norm_eps: f32,
     pub sliding_window: Option<usize>,
     pub layer_types: Vec<String>,
@@ -42,7 +46,21 @@ pub struct Config {
 }
 impl Config {
     pub fn load(path: &Path, context: usize) -> Result<Self> {
-        let mut c: Self = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
+        let path = path.join("config.json");
+        Self::parse(serde_json::from_slice(&std::fs::read(&path)?)?, context)
+            .with_context(|| format!("invalid draft configuration in {}", path.display()))
+    }
+
+    fn parse(mut raw: Value, context: usize) -> Result<Self> {
+        // DSpark exports can put the draft settings at the top level.
+        if raw.get("dflash_config").is_none()
+            && raw["architectures"]
+                .as_array()
+                .is_some_and(|names| names.iter().any(|s| s == DSPARK_ARCHITECTURE))
+        {
+            raw["dflash_config"] = raw.clone();
+        }
+        let mut c: Self = serde_json::from_value(raw)?;
         if c.dspark() {
             c.dflash_config.block_size = c.block_size;
         }
@@ -53,7 +71,7 @@ impl Config {
         ensure!(
             c.architectures
                 .iter()
-                .any(|s| s == "DFlashDraftModel" || s == "Qwen3DSparkModel"),
+                .any(|s| s == "DFlashDraftModel" || s == DSPARK_ARCHITECTURE),
             "expected a DFlashDraftModel or Qwen3DSparkModel checkpoint"
         );
         ensure!(
@@ -73,7 +91,7 @@ impl Config {
         Ok(c)
     }
     pub fn dspark(&self) -> bool {
-        self.architectures.iter().any(|s| s == "Qwen3DSparkModel")
+        self.architectures.iter().any(|s| s == DSPARK_ARCHITECTURE)
     }
     /// DFlash skips the anchor's output; DSpark's first row is a proposal.
     pub fn proposal_offset(&self) -> usize {
@@ -99,6 +117,21 @@ mod tests {
         assert_eq!(c.dflash_config.block_size, 15);
         assert_eq!(c.dflash_config.markov_rank, 256);
         assert!(c.sliding_window.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn minicpm5_dspark_loads_flat_draft_settings() -> Result<()> {
+        let c = Config::load(Path::new("tests/fixtures/minicpm5_moe/dspark"), 4096)?;
+        assert!(c.dspark());
+        assert_eq!(c.num_target_layers, Some(28));
+        assert_eq!(c.dflash_config.target_layer_ids, [1, 7, 13, 19, 25]);
+        assert_eq!(c.context_width(), 10240);
+        assert_eq!(c.dflash_config.mask_token_id, 5);
+        assert_eq!(c.max_proposals(), 7);
+        assert_eq!(c.dflash_config.markov_rank, 256);
+        assert!(c.dflash_config.enable_confidence_head);
+        assert!(c.dflash_config.confidence_head_with_markov);
         Ok(())
     }
 }

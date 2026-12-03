@@ -283,6 +283,8 @@ EXPERT_STORE=/path/to/expert-store
   --spec-draft-n-max 3 run --conversation --temp 0 -n 128 --stats -p '请介绍一下自己。'
 ```
 
+MiniCPM5-15B-A2.5B 也支持 `draft-dspark`，搭配对应的 MiniCPM5-15B-A2.5B-DSpark 草稿。常驻和流式专家模式均可使用，每轮最多提议 7 个 token。
+
 `--spec-draft-n-max` 设置每轮最多提议的 token 数（默认 3，设为 0 关闭投机解码）。MTP 和 DFlash 最多为 7，DSpark 最多为 15；该值还必须小于 `--ubatch-size`，并符合草稿 checkpoint 的限制。`--spec-draft-model` 也可写作 `--model-draft` 或 `-md`。`--spec-draft-p-min` 可截断低置信度提议；`--spec-draft-sampling` 可选 `greedy`（默认）或 `probabilistic` 草稿采样。`run --stats` 输出提议数、接受数及草稿和验证耗时。
 
 ### 双 ubatch prefill 调度

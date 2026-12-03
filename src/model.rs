@@ -356,8 +356,10 @@ pub(crate) fn load_from_config(
         "expert streaming requires a MoE checkpoint"
     );
     anyhow::ensure!(
-        spec.window() == 0 || family.decoder.speculative,
-        "speculative decoding requires a Qwen3.5 or MiniCPM-V 4.7 checkpoint"
+        spec.window() == 0 || family.decoder.speculative.contains(&spec.kind),
+        "{} is unsupported for model architecture {}",
+        spec.kind.as_str(),
+        config["model_type"]
     );
     crate::npu::configure_cpu(&mut options)?;
     let mut model = (family.decoder.load)(options, config)?;

@@ -93,8 +93,12 @@ impl Qwen35 {
         );
         ensure!(
             draft.config.hidden_size == self.weights.config.hidden_size
-                && draft.config.vocab_size == self.info.vocab_size,
-            "DFlash target hidden size or vocabulary mismatch"
+                && draft.config.vocab_size == self.info.vocab_size
+                && draft
+                    .config
+                    .num_target_layers
+                    .is_none_or(|n| n == self.weights.layers.len()),
+            "draft target hidden size, vocabulary or layer count mismatch"
         );
         ensure!(
             self.options.speculation.window() <= draft.config.max_proposals(),
