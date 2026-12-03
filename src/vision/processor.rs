@@ -22,8 +22,14 @@ impl ImageProcessor {
         let Some(family) = VisionFamily::from_config(root) else {
             return Ok(None);
         };
+        let config_path = path.join("preprocessor_config.json");
+        let bytes = match std::fs::read(&config_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| config_path.display().to_string()),
+        };
         let p: Value =
-            serde_json::from_slice(&std::fs::read(path.join("preprocessor_config.json"))?)?;
+            serde_json::from_slice(&bytes).with_context(|| config_path.display().to_string())?;
         let id = |key: &str| required_id(root, key);
         let (vision_start, vision_end, layout) = match family {
             #[cfg(feature = "model-minicpmv47")]

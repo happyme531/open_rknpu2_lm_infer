@@ -361,6 +361,33 @@ pub(super) fn codec() -> Result<(tempfile::TempDir, TextCodec)> {
     let codec = TextCodec::load(dir.path())?;
     Ok((dir, codec))
 }
+
+#[test]
+fn text_checkpoint_without_image_processor_accepts_text_and_rejects_images() -> Result<()> {
+    let (dir, _) = codec()?;
+    for kind in ["qwen3_5_moe", "minicpmv4_7"] {
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&json!({"model_type":kind, "vision_config":{}}))?,
+        )?;
+        let codec = TextCodec::load(dir.path())?;
+        assert_eq!(codec.prepare(&Prompt::Text("A".into()), false)?.tokens, [1]);
+        let image = Prompt::Chat {
+            messages: vec![json!({"role":"user","content":[{"type":"image_url"}]})],
+            tools: None,
+            enable_thinking: false,
+        };
+        assert!(
+            codec
+                .prepare(&image, false)
+                .unwrap_err()
+                .to_string()
+                .contains("does not support images")
+        );
+    }
+    Ok(())
+}
+
 fn run(
     model: &mut Model,
     codec: &TextCodec,
