@@ -15,6 +15,7 @@ const MAX_BYTES: usize = 1024 * 1024;
 
 pub(super) struct Outbox {
     tx: mpsc::Sender<GenerationEvent>,
+    wait_for_capacity: mpsc::Sender<()>,
     cancel: Arc<AtomicBool>,
     events: VecDeque<GenerationEvent>,
     bytes: usize,
@@ -34,26 +35,33 @@ impl Outbox {
         cancel: Arc<AtomicBool>,
         wake: Arc<Notify>,
     ) -> Self {
-        let (tx, mut rx) = mpsc::channel(1);
-        let relay_cancel = cancel.clone();
+        let (wait_for_capacity, mut blocked) = mpsc::channel(1);
+        let tx = downstream.clone();
+        let receiver_cancel = cancel.clone();
         tokio::spawn(async move {
+            let mut waiting = false;
             loop {
-                let ready = tokio::select! {
+                tokio::select! {
                     _ = downstream.closed() => break,
-                    event = rx.recv() => event,
-                };
-                wake.notify_one();
-                let Some(event) = ready else { return };
-                match tokio::time::timeout(TIMEOUT, downstream.send(event)).await {
-                    Ok(Ok(())) => (),
-                    _ => break,
+                    signal = blocked.recv() => {
+                        if signal.is_none() { return; }
+                        waiting = true;
+                    }
+                    permit = downstream.reserve(), if waiting => {
+                        let Ok(permit) = permit else { break };
+                        // The scheduler is the only sender. Let it use this capacity.
+                        drop(permit);
+                        waiting = false;
+                        wake.notify_one();
+                    }
                 }
             }
-            relay_cancel.store(true, Ordering::Release);
+            receiver_cancel.store(true, Ordering::Release);
             wake.notify_one();
         });
         Self {
             tx,
+            wait_for_capacity,
             cancel,
             events: VecDeque::new(),
             bytes: 0,
@@ -108,7 +116,10 @@ impl Outbox {
                 }
                 Err(mpsc::error::TrySendError::Full(event)) => {
                     self.events.push_front(event);
-                    self.blocked_since.get_or_insert(now);
+                    if self.blocked_since.is_none() {
+                        self.blocked_since = Some(now);
+                        let _ = self.wait_for_capacity.try_send(());
+                    }
                     return true;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => return false,

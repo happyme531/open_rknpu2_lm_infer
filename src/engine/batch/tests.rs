@@ -33,6 +33,7 @@ struct Model {
     reject_mixed_prefill: bool,
     reject_admission: Option<usize>,
     preparations: std::cell::Cell<usize>,
+    before_encode: Option<Box<dyn FnOnce()>>,
 }
 
 impl Model {
@@ -58,11 +59,21 @@ impl Model {
             reject_mixed_prefill,
             reject_admission: None,
             preparations: Default::default(),
+            before_encode: None,
         }
     }
 }
 
 impl BatchModel for Model {
+    fn encode_image(
+        &mut self,
+        _: &crate::vision::PreparedImage,
+        _: &AtomicBool,
+    ) -> Result<Arc<[f32]>> {
+        self.before_encode.take().expect("unexpected image encode")();
+        Ok(vec![1.0].into())
+    }
+
     fn info(&self) -> &ModelInfo {
         &self.info
     }
@@ -497,7 +508,7 @@ async fn shared_only_victim_replans_and_waiting_streams_are_reaped() -> Result<(
     assert_eq!(plan.iter().map(|w| w.slot).collect::<Vec<_>>(), [0]);
     assert_eq!(scheduler.waiting.len(), 2);
     assert_eq!(sender.waiting(), 2);
-    // No other worker ticks run here. Fill the pending relay on the victim
+    // No other worker ticks run here. Fill the output channel on the victim
     // at the front so its deadline must be serviced while it has no slot.
     let req = scheduler.waiting.front_mut().unwrap().resumed().unwrap();
     assert_eq!(req.id, 2);
@@ -513,6 +524,60 @@ async fn shared_only_victim_replans_and_waiting_streams_are_reaped() -> Result<(
     scheduler.reap(now + TIMEOUT)?;
     assert!(scheduler.waiting.is_empty());
     assert_eq!(sender.waiting(), 0);
+    Ok(())
+}
+
+fn add_image(input: &mut PreparedInput) {
+    input.images.push(Arc::new(crate::vision::PreparedImage {
+        identity: [1; 32],
+        data: crate::vision::PreparedImageData::Qwen35 {
+            grid: [1, 2, 2],
+            patches: vec![0.; 4 * 1536].into(),
+        },
+    }));
+    input.image_spans.push(crate::input::VisualSpan {
+        start: 0,
+        image_index: 0,
+        feature_offset: 0,
+        tokens: 1,
+    });
+}
+
+#[tokio::test]
+async fn ready_text_reaches_client_before_image_encode() -> Result<()> {
+    let (_dir, codec) = crate::engine::tests::codec()?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sender = Sender {
+        tx,
+        kv_pool_tokens: 16,
+        waiting: Arc::default(),
+        wake: Arc::default(),
+        next_id: AtomicU64::new(1),
+    };
+    let _text = submit(&sender, 1, 1, 7, &[])?;
+    let _image = submit(&sender, 1, 1, 7, &[])?;
+    let mut text = rx.try_recv()?;
+    let mut image = rx.try_recv()?;
+    add_image(&mut image.job.input);
+    let (events, mut client) = mpsc::channel(2);
+    text.job.events = events;
+    let mut model = Model::new(Arc::default(), false);
+    model.before_encode = Some(Box::new(move || {
+        assert!(matches!(client.try_recv(), Ok(GenerationEvent::Token(_))));
+        assert!(matches!(
+            client.try_recv(),
+            Ok(GenerationEvent::Finished(_))
+        ));
+    }));
+    let mut scheduler = Scheduler::new(Box::new(model), &codec, Arc::default(), false);
+    for queued in [text, image] {
+        scheduler
+            .waiting
+            .push_back(Waiting::new(queued, sender.wake.clone()));
+    }
+    let plan = scheduler.plan()?;
+    scheduler.execute(&plan)?;
+    assert!(scheduler.encode_one_image()?);
     Ok(())
 }
 
@@ -535,23 +600,7 @@ async fn repeatedly_preempted_request_keeps_history_and_original_usage() -> Resu
         let mut queued = rx.try_recv()?;
         queued.job.input.next_position = 1;
         queued.job.input.positions = vec![[0; 3]; 2];
-        queued
-            .job
-            .input
-            .images
-            .push(std::sync::Arc::new(crate::vision::PreparedImage {
-                identity: [1; 32],
-                data: crate::vision::PreparedImageData::Qwen35 {
-                    grid: [1, 2, 2],
-                    patches: vec![0.; 4 * 1536].into(),
-                },
-            }));
-        queued.job.input.image_spans.push(crate::input::VisualSpan {
-            start: 0,
-            image_index: 0,
-            feature_offset: 0,
-            tokens: 1,
-        });
+        add_image(&mut queued.job.input);
         let mut waiting = Waiting::new(queued, sender.wake.clone());
         let mut encodes = 0;
         for generation in 0..=interruptions {

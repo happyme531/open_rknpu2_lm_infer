@@ -398,10 +398,18 @@ impl<'a> Scheduler<'a> {
     fn encode_one_image(&mut self) -> Result<bool> {
         for offset in 0..self.active.len() {
             let slot = (self.vision_cursor + offset) % self.active.len();
+            let Some(i) = self.active[slot].as_ref().and_then(Request::needs_vision) else {
+                continue;
+            };
+            // Deliver decoder output, including Finished, before the synchronous ViT call.
+            let now = Instant::now();
+            if self.reap(now)? {
+                self.publish(true);
+            }
+            self.flush_terminal(now);
             let Some(r) = &mut self.active[slot] else {
                 continue;
             };
-            let Some(i) = r.needs_vision() else { continue };
             if r.outbox.cancelled() {
                 continue;
             }
@@ -426,6 +434,11 @@ impl<'a> Scheduler<'a> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn flush_terminal(&mut self, now: Instant) {
+        self.terminal
+            .retain_mut(|outbox| outbox.flush(now) && outbox.blocked());
     }
 
     fn execute(&mut self, plan: &[Planned]) -> Result<()> {
@@ -545,7 +558,7 @@ impl<'a> Scheduler<'a> {
         shutdown: Arc<AtomicBool>,
     ) {
         while !shutdown.load(Ordering::Acquire) {
-            // The relay tasks share this runtime and run between device steps.
+            // Let capacity and cancellation notifications run between device steps.
             tokio::task::yield_now().await;
             // A continuous stream of arrivals must leave time for active requests.
             for _ in 0..rx.len() {
@@ -564,8 +577,7 @@ impl<'a> Scheduler<'a> {
                     continue;
                 }
             };
-            self.terminal
-                .retain_mut(|output| output.flush(now) && output.blocked());
+            self.flush_terminal(now);
             if self.waiting.is_empty() {
                 self.refill_started.fill(None);
             }
