@@ -1329,11 +1329,11 @@ mod tests {
         options.path = dir.path().to_owned();
         let error = crate::model::load(options).err().unwrap();
         let expected = if cfg!(feature = "model-qwen3") {
-            "Qwen3.5 or MiniCPM-V 4.7"
+            "draft-mtp is unsupported for model architecture \"qwen3\""
         } else {
             "not enabled in this build"
         };
-        assert!(error.to_string().contains(expected));
+        assert!(error.to_string().contains(expected), "{error:#}");
     }
 
     #[test]
