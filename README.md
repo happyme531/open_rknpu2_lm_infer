@@ -73,6 +73,19 @@ Measured with two complete coding requests from Arena-Hard-v2, containing 498 an
 | Streaming + DSpark 3 | 33.98 | 4.92 | 44.44 | 5.74 | 5.46 / 5.88 |
 | Streaming + DSpark 3 + expert skipping | 41.19 | 7.89 | 54.78 | 8.02 | 5.34 / 5.69 |
 
+### MiniCPM5-15B-A2.5B (W4A8-Mixed, DSpark 3)
+
+Both RK3588 boards ran at 1 GHz NPU, 2.256 GHz on the big CPU cores, and 2.112 GHz DDR. Both used board-specific tuning caches, ctx-size 4352, ubatch 128, one prefill lane, and greedy generation. DSpark used the matching FP16 draft with up to three proposals per round. Streaming used a local GM7 NVMe SSD, O_DIRECT, prefetch, and 16 hot expert slots per layer with full top-16 routing.
+
+The two coding prompts come from [Arena-Hard-v2](https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/eval_datasets/arena-hard-v2.jsonl) (zero-based rows 247 and 222). The short prompt ends with a thank-you, and 20 blank lines were removed from the long prompt to reach exactly 512 and 4096 tokens after chat templating. Each case ran twice in separate processes, generating 129 tokens per run. Decode counts the 128 tokens after the first output. Prefill includes draft context preparation and the first output-head call. Decode includes drafting, verification, and commit. The table shows the mean ± sample standard deviation. The resident and streaming results come from different boards.
+
+| No. | Expert mode and board | Prompt tokens | Prefill (tok/s) | Decode128 (tok/s) |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Resident · Firefly ITX-3588J 32 GB | 512 | 82.179 ± 0.443 | 15.512 ± 0.142 |
+| 2 | Resident · Firefly ITX-3588J 32 GB | 4096 | 74.251 ± 0.274 | 11.347 ± 0.022 |
+| 3 | SSD streaming · H88K 8 GB | 512 | 41.978 ± 1.099 | 4.937 ± 0.168 |
+| 4 | SSD streaming · H88K 8 GB | 4096 | 49.428 ± 0.186 | 4.666 ± 0.237 |
+
 <details>
 <summary>Historical benchmark results</summary>
 

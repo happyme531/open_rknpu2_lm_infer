@@ -73,6 +73,19 @@
 | 流式加载＋DSpark 3 | 33.98 | 4.92 | 44.44 | 5.74 | 5.46 / 5.88 |
 | 流式加载＋DSpark 3＋专家跳过 | 41.19 | 7.89 | 54.78 | 8.02 | 5.34 / 5.69 |
 
+### MiniCPM5-15B-A2.5B（W4A8-Mixed，DSpark 3）
+
+两块 RK3588 均固定 NPU 1 GHz、CPU 大核 2.256 GHz、DDR 2.112 GHz，使用板端调优缓存、ctx-size 4352、ubatch 128、单路前填和贪婪生成。DSpark 使用配套 FP16 草稿，每轮最多提议 3 个 token。流式使用本地 GM7 NVMe，开启 O_DIRECT 和预取，每层 16 个热专家槽，保留完整 top-16。
+
+取 [Arena-Hard-v2](https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/eval_datasets/arena-hard-v2.jsonl) 的两条编程请求（从 0 计数的第 247、222 条），短提示补一句致谢，长提示去掉 20 个空行，使套聊天模板后的输入恰好为 512 和 4096 token。每档用独立进程生成两次，每次生成 129 token，首 token 之后的 128 个计入 decode。前填含草稿上下文准备和首个输出头，decode 含起草、验证和提交。表中为两次的均值 ± 样本标准差。全驻留与流式使用不同板卡。
+
+| 序号 | 专家模式与设备 | 输入 token | Prefill (tok/s) | Decode128 (tok/s) |
+| --- | --- | ---: | ---: | ---: |
+| 1 | 全驻留 · Firefly ITX-3588J 32 GB | 512 | 82.179 ± 0.443 | 15.512 ± 0.142 |
+| 2 | 全驻留 · Firefly ITX-3588J 32 GB | 4096 | 74.251 ± 0.274 | 11.347 ± 0.022 |
+| 3 | SSD 流式 · H88K 8 GB | 512 | 41.978 ± 1.099 | 4.937 ± 0.168 |
+| 4 | SSD 流式 · H88K 8 GB | 4096 | 49.428 ± 0.186 | 4.666 ± 0.237 |
+
 <details>
 <summary>历史评测数据</summary>
 
