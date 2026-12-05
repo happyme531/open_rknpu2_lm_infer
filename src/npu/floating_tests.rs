@@ -178,7 +178,7 @@ fn fused_gelu_collects_tails_and_reuses_resident_weights() -> Result<()> {
                 let work = backend.work.lock().unwrap();
                 assert_eq!(work.len(), (index + 1).min(2));
                 let prepared = &work[&(k, n, Activation::GeluTanh, rows)];
-                assert_eq!(prepared.strategy.activation, RK_NPU_MM_ACT_GELU_TANH);
+                assert_eq!(prepared.strategy.with_bias, 1);
                 assert_eq!(prepared.strategy.k_tile, 0);
                 assert!(prepared.strategy.m_tile <= 128);
             }

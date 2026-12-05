@@ -293,10 +293,18 @@ impl Cpu {
         }
     }
     pub fn dense_head(&self, weight: &Tensor, input: &[f32], output: &mut [f32]) {
+        // One task per block of rows: a task per vocabulary row spends longer
+        // in the scheduler than on its own 1.8 KB of weights.
+        const BLOCK: usize = 64;
         self.pool.install(|| {
-            output.par_iter_mut().enumerate().for_each(|(n, out)| {
-                *out = dense_dot(weight, n, input);
-            })
+            output
+                .par_chunks_mut(BLOCK)
+                .enumerate()
+                .for_each(|(index, block)| {
+                    for (offset, out) in block.iter_mut().enumerate() {
+                        *out = dense_dot(weight, index * BLOCK + offset, input);
+                    }
+                })
         });
     }
     pub fn dense_head_batch(&self, weight: &Tensor, input: &[f32], output: &mut [f32]) {

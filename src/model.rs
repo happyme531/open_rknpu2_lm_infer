@@ -25,6 +25,7 @@ pub mod dflash;
     reason = "Shared expert scheduling remains available in every model build."
 )]
 pub mod experts;
+pub(crate) mod head_w8;
 #[cfg(feature = "model-ling3tiny")]
 pub mod ling3tiny;
 pub(crate) mod metadata;

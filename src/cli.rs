@@ -13,6 +13,15 @@ use std::{
     path::PathBuf,
 };
 
+#[cfg(rknpu_soc_rk3562)]
+const fn default_npu_mask() -> u32 {
+    1
+}
+#[cfg(not(rknpu_soc_rk3562))]
+const fn default_npu_mask() -> u32 {
+    7
+}
+
 #[derive(Parser)]
 #[command(
     name = crate::PROJECT_NAME,
@@ -87,9 +96,9 @@ pub struct ModelArgs {
     pub checkpoint_min_step: usize,
     #[arg(short = 't', long, global = true, default_value_t = 4)]
     pub threads: usize,
-    #[arg(long, global = true, default_value = "7", value_parser = parse_u32)]
+    #[arg(long, global = true, default_value_t = default_npu_mask(), value_parser = parse_u32)]
     pub npu_mask: u32,
-    #[arg(short = 'C', long, global = true, default_value = "0xf0", value_parser = parse_u64)]
+    #[arg(short = 'C', long, global = true, default_value_t = if cfg!(rknpu_soc_rk3562) { 0x0f } else { 0xf0 }, value_parser = parse_u64)]
     pub cpu_mask: u64,
     #[arg(
         long,
@@ -331,9 +340,16 @@ impl ModelArgs {
         } else {
             self.context
         };
-        if self.npu_mask == 0 || self.npu_mask > 7 {
-            bail!("npu-mask must select one or more of the three NPU cores (1..7)");
-        }
+        #[cfg(rknpu_soc_rk3562)]
+        ensure!(
+            self.npu_mask == 1,
+            "RK3562 exposes one NPU core; use --npu-mask 1"
+        );
+        #[cfg(not(rknpu_soc_rk3562))]
+        ensure!(
+            self.npu_mask != 0 && self.npu_mask <= 7,
+            "npu-mask must select one or more of the three NPU cores (1..7)"
+        );
         let tune_cache = self
             .tune_cache
             .clone()

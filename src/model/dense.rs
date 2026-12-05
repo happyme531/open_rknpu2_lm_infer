@@ -2,6 +2,7 @@ use super::{
     LanguageModel, ModelInfo, ModelOptions,
     checkpoint::{QuantLoader, Tensor, TensorStore},
     cpu::Cpu,
+    head_w8,
     output_head::OutputHead,
     projection::Projection,
     trace::Trace,
@@ -132,7 +133,7 @@ impl Dense {
             .as_str()
             .context("missing model_type")?;
         ensure!(
-            matches!(architecture, "qwen3" | "llama" | "granite")
+            matches!(architecture, "qwen3" | "qwen2" | "llama" | "granite")
                 && config["hidden_act"] == "silu"
                 && !config["attention_bias"].as_bool().unwrap_or(false)
                 && !config["mlp_bias"].as_bool().unwrap_or(false)
@@ -142,7 +143,7 @@ impl Dense {
                     .as_str()
                     .is_none_or(|s| s == "default")
                 && config["num_experts"].is_null(),
-            "dense Qwen3/Llama/Granite require standard RoPE, SiLU and no projection bias/sliding window"
+            "dense Qwen2/Qwen3/Llama/Granite require standard RoPE, SiLU and no sliding-window attention"
         );
         let h = dimension(&config, "hidden_size")?;
         let f = dimension(&config, "intermediate_size")?;
@@ -213,8 +214,7 @@ impl Dense {
         let embedding = loader.store.get("model.embed_tokens.weight")?;
         embedding.require_shape(&[vocab, h], "embedding")?;
         ensure!(embedding.floating(), "embedding must be BF16/F16/F32");
-        let quantized = loader.store.contains("lm_head.weight_scale")
-            || loader.store.contains("lm_head.weight_packed");
+        let quantized = loader.quantized("lm_head");
         let tied = config["tie_word_embeddings"].as_bool().unwrap_or(false);
         ensure!(
             !(quantized && tied),
@@ -352,6 +352,12 @@ impl Dense {
                 h,
             )?
         };
+        // XR_HEAD_W8 projects a floating head from an INT8 copy on the NPU.
+        // That changes the logits a little; the floating head stays the default.
+        let mut head = head;
+        if head_w8::requested() && logits_scaling == 1.0 && batch_config.is_none() {
+            head.enable_int8_copy(&backends[0])?;
+        }
         let final_norm = norm(&loader, "model.norm.weight", h)?;
         let mut cosine = vec![0.0; options.context * d / 2];
         let mut sine = cosine.clone();
@@ -965,13 +971,13 @@ impl LanguageModel for Dense {
         );
         result["mapped_weight_bytes"] = json!(self.loader.store.mapped_bytes());
         result["lm_head_weight_bits"] = json!(self.weights.head.bits());
-        result["lm_head_backend"] = json!(
-            self.weights
-                .head
-                .bits()
-                .map(|b| format!("open-rknpu2-w{b}a8"))
-                .unwrap_or_else(|| "cpu-floating".into())
-        );
+        result["lm_head_backend"] = json!(match self.weights.head.bits() {
+            Some(bits) => format!("open-rknpu2-w{bits}a8"),
+            None if self.weights.head.has_int8_copy() => {
+                "open-rknpu2-w8a8-copy-of-floating-head".into()
+            }
+            None => "cpu-floating".into(),
+        });
         result["prefill_workspace_cached_domains"] =
             json!(super::workspace::cached_domains(&self.backends));
         result["prefill_ubatches"] = json!(self.options.prefill_ubatches);

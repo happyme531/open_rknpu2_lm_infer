@@ -82,7 +82,7 @@ const FAMILIES: &[Family] = &[
     #[cfg(feature = "model-qwen3")]
     Family {
         name: "qwen3",
-        model_types: &["qwen3"],
+        model_types: &["qwen3", "qwen2"],
         decoder: &DENSE,
     },
     #[cfg(feature = "model-llama")]

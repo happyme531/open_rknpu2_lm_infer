@@ -21,6 +21,160 @@ use std::{
 )]
 mod ffi {
     include!(concat!(env!("OUT_DIR"), "/npu_bindings.rs"));
+
+    #[repr(C)]
+    pub struct rk_npu_rk3562_quant_b {
+        _private: [u8; 0],
+    }
+    #[cfg(rknpu_soc_rk3562)]
+    unsafe extern "C" {
+        pub fn rk_npu_rk3562_quant_b_create(
+            domain: *mut rk_npu_iommu_domain,
+            n: i32,
+            k: i32,
+            weight_bits: i32,
+            k_tile: i32,
+            tile_n: i32,
+        ) -> *mut rk_npu_rk3562_quant_b;
+        pub fn rk_npu_rk3562_quant_b_upload(
+            packed: *mut rk_npu_rk3562_quant_b,
+            weights: *const i8,
+        ) -> i32;
+        pub fn rk_npu_rk3562_quant_b_free(packed: *mut rk_npu_rk3562_quant_b);
+        pub fn rk_npu_rk3562_quant_f32_packed(
+            domain: *mut rk_npu_iommu_domain,
+            m: i32,
+            n: i32,
+            k: i32,
+            weight_bits: i32,
+            input: *const f32,
+            input_scale: *const f32,
+            packed: *const rk_npu_rk3562_quant_b,
+            weight_scale: *const f32,
+            output: *mut f32,
+        ) -> i32;
+    }
+
+    // RK3562's GQA path is implemented by rknpu-ops' SoC-specific attention
+    // entry points, not the RK3588-only experimental workspace API above.
+    #[repr(C)]
+    pub struct rk_npu_rk3562_kv_cache {
+        _private: [u8; 0],
+    }
+    unsafe extern "C" {
+        pub fn rk_npu_rk3562_kv_cache_create(
+            domain: *mut rk_npu_iommu_domain,
+            capacity: i32,
+            kv_heads: i32,
+            dim: i32,
+        ) -> *mut rk_npu_rk3562_kv_cache;
+        pub fn rk_npu_rk3562_kv_cache_free(cache: *mut rk_npu_rk3562_kv_cache);
+        pub fn rk_npu_rk3562_kv_cache_load(
+            cache: *mut rk_npu_rk3562_kv_cache,
+            tokens: i32,
+            k: *const u16,
+            v: *const u16,
+        ) -> i32;
+        pub fn rk_npu_rk3562_kv_cache_append(
+            cache: *mut rk_npu_rk3562_kv_cache,
+            tokens: i32,
+            k: *const u16,
+            v: *const u16,
+        ) -> i32;
+        pub fn rk_npu_rk3562_kv_cache_truncate(
+            cache: *mut rk_npu_rk3562_kv_cache,
+            length: i32,
+        ) -> i32;
+        pub fn rk_npu_rk3562_kv_cache_length(cache: *const rk_npu_rk3562_kv_cache) -> i32;
+        pub fn rk_npu_rk3562_kv_cache_capacity(cache: *const rk_npu_rk3562_kv_cache) -> i32;
+        pub fn rk_npu_rk3562_kv_cache_reserve(
+            cache: *mut rk_npu_rk3562_kv_cache,
+            capacity: i32,
+        ) -> i32;
+        pub fn rk_npu_rk3562_kv_cache_append_run(
+            cache: *mut rk_npu_rk3562_kv_cache,
+            query_heads: i32,
+            queries: i32,
+            q: *const u16,
+            tokens: i32,
+            k: *const u16,
+            v: *const u16,
+            scale: f32,
+            causal_offset: i32,
+            mask: *const u8,
+            output: *mut f32,
+        ) -> i32;
+    }
+
+    // Temporary source-compatibility stubs: this upstream fork does not expose
+    // paged KV pools/pages. The single-sequence path uses dynamic caches only.
+    #[repr(C)]
+    pub struct rk_npu_attention_f16_pool {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct rk_npu_attention_f16_page {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct rk_npu_attention_f16_pool_info {
+        pub max_pages: u64,
+        pub allocated_pages: u64,
+        pub free_pages: u64,
+        pub allocated_bytes: u64,
+        pub page_bytes: u64,
+    }
+    pub const RK_NPU_ATTENTION_F16_PAGED_KV: u32 = 1 << 31;
+    pub unsafe extern "C" fn rk_npu_attention_f16_pool_create(
+        _: *mut rk_npu_iommu_domain,
+        _: *const rk_npu_attention_f16_config,
+        out: *mut *mut rk_npu_attention_f16_pool,
+    ) -> i32 {
+        unsafe { *out = std::ptr::null_mut() };
+        -1
+    }
+    pub unsafe extern "C" fn rk_npu_attention_f16_pool_free(_: *mut rk_npu_attention_f16_pool) {}
+    pub unsafe extern "C" fn rk_npu_attention_f16_pool_add_capacity(
+        _: *mut rk_npu_attention_f16_pool,
+        _: u64,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe extern "C" fn rk_npu_attention_f16_pool_get_info(
+        _: *mut rk_npu_attention_f16_pool,
+        _: *mut rk_npu_attention_f16_pool_info,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe extern "C" fn rk_npu_attention_f16_cache_create_pooled(
+        _: *mut rk_npu_attention_f16_pool,
+        out: *mut *mut rk_npu_attention_f16_cache,
+    ) -> i32 {
+        unsafe { *out = std::ptr::null_mut() };
+        -1
+    }
+    pub unsafe extern "C" fn rk_npu_attention_f16_page_seal(
+        _: *mut rk_npu_attention_f16_cache,
+        _: i32,
+        out: *mut *mut rk_npu_attention_f16_page,
+    ) -> i32 {
+        unsafe { *out = std::ptr::null_mut() };
+        -1
+    }
+    pub unsafe extern "C" fn rk_npu_attention_f16_page_free(_: *mut rk_npu_attention_f16_page) {}
+    pub unsafe extern "C" fn rk_npu_attention_f16_cache_attach_pages(
+        _: *mut rk_npu_attention_f16_cache,
+        _: *const *const rk_npu_attention_f16_page,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe extern "C" fn rk_npu_attention_f16_cache_trim_reservation(
+        _: *mut rk_npu_attention_f16_cache,
+    ) -> i32 {
+        -1
+    }
 }
 pub(crate) use ffi::rk_npu_attention_f16_pool_info as KvPoolInfo;
 use ffi::*;
@@ -84,6 +238,12 @@ pub fn configure_cpu(options: &mut ModelOptions) -> Result<()> {
         [128, 256, 512, 1024, 2048, 4096].contains(&options.attention_tile),
         "attention tile must be 128/256/512/1024/2048/4096"
     );
+    #[cfg(rknpu_soc_rk3562)]
+    ensure!(
+        options.npu_mask == 1,
+        "RK3562 exposes one NPU core; use mask 1"
+    );
+    #[cfg(not(rknpu_soc_rk3562))]
     ensure!(
         [1, 2, 4, 3, 7].contains(&options.npu_mask),
         "NPU mask must be 1/2/4/3/7"
@@ -174,6 +334,7 @@ unsafe impl Sync for Handle<rk_npu_ctx> {}
 unsafe impl Sync for Handle<rk_npu_iommu_domain> {}
 unsafe impl Sync for Handle<rk_npu_w4a8_weights> {}
 unsafe impl Sync for Handle<rk_npu_f32i8f32_weights> {}
+unsafe impl Sync for Handle<rk_npu_rk3562_quant_b> {}
 unsafe impl Sync for Handle<rk_npu_w4a8_tuning_profile> {}
 impl<T> Handle<T> {
     fn new(raw: *mut T, free: unsafe extern "C" fn(*mut T), name: &str) -> Result<Self> {
@@ -414,6 +575,8 @@ pub struct Backend(Arc<Mutex<BackendInner>>);
 pub struct Linear {
     w4: Option<Handle<rk_npu_w4a8_weights>>,
     w8: Option<Handle<rk_npu_f32i8f32_weights>>,
+    w8_rk3562: Option<Handle<rk_npu_rk3562_quant_b>>,
+    w8_scales: Option<Vec<f32>>,
     key: Key,
     owner: Backend,
     compressed_layout_generation: Option<AtomicU64>,
@@ -531,6 +694,11 @@ impl Backend {
     }
 
     pub fn new(options: &ModelOptions, domain_id: u32) -> Result<Self> {
+        #[cfg(rknpu_soc_rk3562)]
+        let domain_id = {
+            let _ = domain_id;
+            0
+        };
         if let Ok(value) = std::env::var("RK_NPU_W4A8_K_TILE_MULTIPLIER") {
             ensure!(
                 value.parse::<f64>().ok() == Some(1.0),
@@ -600,89 +768,130 @@ impl Backend {
     pub fn load(&self, mut matrix: QuantMatrix, reload: Option<Reload>) -> Result<Linear> {
         matrix.validate()?;
         let mut b = self.0.lock().unwrap();
+        #[allow(unused_mut)]
         let mut w4 = None;
-        let mut w8 = None;
+        #[allow(unused_mut)]
+        let mut w8: Option<Handle<rk_npu_f32i8f32_weights>> = None;
+        #[allow(unused_assignments)]
+        let mut quant_rk3562 = None;
+        #[allow(unused_assignments)]
+        let mut quant_scales = None;
+        #[allow(unused_mut)]
         let mut profile = None;
         let kt;
-        if matrix.bits == 4 {
-            let cfg = rk_npu_i4_weight_config {
-                K: matrix.k as i32,
-                N: matrix.n as i32,
-                k_tile: 0,
-            };
-            let handle = Handle::new(
-                unsafe {
-                    rk_npu_w4a8_weights_create(
-                        b.domain.raw,
-                        &cfg,
-                        matrix.codes.as_ptr(),
-                        matrix.scales.as_ptr(),
-                    )
-                },
-                rk_npu_w4a8_weights_free,
-                "certified W4 weights",
-            )
-            .with_context(|| format!("allocate weights in IOMMU domain {}", b.domain_id))?;
-            let mut info = rk_npu_w4a8_weight_info::default();
-            check(
-                unsafe { rk_npu_w4a8_weights_query(handle.raw, &mut info) },
-                "W4 weight query",
-            )?;
+        #[cfg(rknpu_soc_rk3562)]
+        {
             ensure!(
-                info.bound_relaxed == 0 && info.multiplier == 1.0,
-                "uncertified W4 weights"
+                !b.options.compress_w8a8,
+                "RK3562 packed W4/W8A8 path does not support --compress-w8a8 yet"
             );
-            kt = info.config.k_tile as usize;
-            let mut bytes = 0;
-            check(
-                unsafe { rk_npu_i4_weights_memory_query(&info.config, &mut bytes) },
-                "W4 weight memory",
-            )?;
-            b.weight_bytes += bytes + matrix.n as u64 * 8;
-            b.loaded_w4 += 1;
-            profile = Some(Arc::new(Handle::new(
-                unsafe { rk_npu_w4a8_tuning_profile_from_weights(handle.raw) },
-                rk_npu_w4a8_tuning_profile_free,
-                "W4 tuning profile",
-            )?));
-            w4 = Some(handle);
-        } else {
-            kt = b.w8_partition(matrix.k, matrix.n)?;
-            let cfg = rk_npu_matmul_weight_config {
-                K: matrix.k as i32,
-                N: matrix.n as i32,
-                k_tile: kt as i32,
-            };
+            let bits = matrix.bits;
             let handle = Handle::new(
                 unsafe {
-                    // The lossless constructor compares complete encoded tile sizes
-                    // and retains native INT8 storage for tiles that do not shrink.
-                    let create = if b.options.compress_w8a8 {
-                        rk_npu_f32i8f32_weights_create_compress
-                    } else {
-                        rk_npu_f32i8f32_weights_create
-                    };
-                    create(
+                    rk_npu_rk3562_quant_b_create(
                         b.domain.raw,
-                        &cfg,
-                        matrix.codes.as_ptr(),
-                        matrix.scales.as_ptr(),
+                        matrix.n as i32,
+                        matrix.k as i32,
+                        bits as i32,
+                        0,
+                        0,
                     )
                 },
-                rk_npu_f32i8f32_weights_free,
-                "W8 weights",
-            )
-            .with_context(|| format!("allocate weights in IOMMU domain {}", b.domain_id))?;
-            let mut info = rk_npu_matmul_weight_requirements::default();
-            check(
-                unsafe { rk_npu_f32i8f32_weights_memory_query(&cfg, &mut info) },
-                "W8 weight memory",
+                rk_npu_rk3562_quant_b_free,
+                "RK3562 packed quantized weights",
             )?;
-            // The shape-only query describes raw storage, including when DCOMP
-            // is enabled. Keep this estimate for domain capacity planning.
-            b.weight_bytes += info.bytes;
-            b.loaded_w8 += 1;
-            w8 = Some(handle);
+            check(
+                unsafe { rk_npu_rk3562_quant_b_upload(handle.raw, matrix.codes.as_ptr()) },
+                "upload RK3562 packed quantized weights",
+            )?;
+            kt = 0;
+            b.weight_bytes += matrix.codes.len() as u64 + matrix.scales.len() as u64 * 4;
+            if bits == 4 {
+                b.loaded_w4 += 1;
+            } else {
+                b.loaded_w8 += 1;
+            }
+            quant_scales = Some(matrix.scales.clone());
+            quant_rk3562 = Some(handle);
+        }
+        #[cfg(not(rknpu_soc_rk3562))]
+        {
+            if matrix.bits == 4 {
+                let cfg = rk_npu_i4_weight_config {
+                    K: matrix.k as i32,
+                    N: matrix.n as i32,
+                    k_tile: 0,
+                };
+                let handle = Handle::new(
+                    unsafe {
+                        rk_npu_w4a8_weights_create(
+                            b.domain.raw,
+                            &cfg,
+                            matrix.codes.as_ptr(),
+                            matrix.scales.as_ptr(),
+                        )
+                    },
+                    rk_npu_w4a8_weights_free,
+                    "certified W4 weights",
+                )
+                .with_context(|| format!("allocate weights in IOMMU domain {}", b.domain_id))?;
+                let mut info = rk_npu_w4a8_weight_info::default();
+                check(
+                    unsafe { rk_npu_w4a8_weights_query(handle.raw, &mut info) },
+                    "W4 weight query",
+                )?;
+                ensure!(
+                    info.bound_relaxed == 0 && info.multiplier == 1.0,
+                    "uncertified W4 weights"
+                );
+                kt = info.config.k_tile as usize;
+                let mut bytes = 0;
+                check(
+                    unsafe { rk_npu_i4_weights_memory_query(&info.config, &mut bytes) },
+                    "W4 weight memory",
+                )?;
+                b.weight_bytes += bytes + matrix.n as u64 * 8;
+                b.loaded_w4 += 1;
+                profile = Some(Arc::new(Handle::new(
+                    unsafe { rk_npu_w4a8_tuning_profile_from_weights(handle.raw) },
+                    rk_npu_w4a8_tuning_profile_free,
+                    "W4 tuning profile",
+                )?));
+                w4 = Some(handle);
+            } else if matrix.bits == 8 {
+                kt = b.w8_partition(matrix.k, matrix.n)?;
+                let cfg = rk_npu_matmul_weight_config {
+                    K: matrix.k as i32,
+                    N: matrix.n as i32,
+                    k_tile: kt as i32,
+                };
+                let handle = Handle::new(
+                    unsafe {
+                        let create = if b.options.compress_w8a8 {
+                            rk_npu_f32i8f32_weights_create_compress
+                        } else {
+                            rk_npu_f32i8f32_weights_create
+                        };
+                        create(
+                            b.domain.raw,
+                            &cfg,
+                            matrix.codes.as_ptr(),
+                            matrix.scales.as_ptr(),
+                        )
+                    },
+                    rk_npu_f32i8f32_weights_free,
+                    "W8 weights",
+                )
+                .with_context(|| format!("allocate weights in IOMMU domain {}", b.domain_id))?;
+                let mut info = rk_npu_matmul_weight_requirements::default();
+                check(
+                    unsafe { rk_npu_f32i8f32_weights_memory_query(&cfg, &mut info) },
+                    "W8 weight memory",
+                )?;
+                b.weight_bytes += info.bytes;
+                b.loaded_w8 += 1;
+                w8 = Some(handle);
+            }
         }
         let key = (matrix.bits, matrix.k, matrix.n, kt);
         if !b.material.contains_key(&key) {
@@ -699,12 +908,14 @@ impl Backend {
                 },
             );
         }
-        b.with_work(key, 1, |_| Ok(()))?;
+        if quant_rk3562.is_none() {
+            b.with_work(key, 1, |_| Ok(()))?;
+        }
         let material = b.material.get_mut(&key).unwrap();
         if material.reload.is_some() {
             material.matrix.codes = Vec::new();
         }
-        let compressed_layout_generation = (key.0 == 8 && b.options.compress_w8a8).then(|| {
+        let compressed_layout_generation = (w8.is_some() && b.options.compress_w8a8).then(|| {
             b.compression_scratch.store(true, Ordering::Release);
             AtomicU64::new(unsafe {
                 rk_npu_f32i8f32_weights_compressed_layout_generation(w8.as_ref().unwrap().raw)
@@ -713,6 +924,8 @@ impl Backend {
         Ok(Linear {
             w4,
             w8,
+            w8_rk3562: quant_rk3562,
+            w8_scales: quant_scales,
             key,
             owner: self.clone(),
             compressed_layout_generation,
@@ -851,6 +1064,19 @@ impl Backend {
             "native GQA requires Hq divisible by Hkv, Hkv within 1..32, D divisible by 32 and a positive softmax scale"
         );
         let paged = matches!(storage, AttentionStorage::Pooled { .. });
+        #[cfg(rknpu_soc_rk3562)]
+        if !paged && !noncausal {
+            return Attention::rk3562(
+                self.clone(),
+                b.context.raw,
+                b.options.context,
+                query_heads,
+                kv_heads,
+                dimension,
+                softmax_scale,
+                b.options.attention_tile,
+            );
+        }
         if b.attention.is_none() {
             let mut config =
                 attention_config(&b.options, query_heads, kv_heads, dimension, softmax_scale);
@@ -905,17 +1131,20 @@ impl Backend {
             )?;
         }
         Ok(Attention {
-            cache: Mutex::new(Handle::new(
+            cache: Mutex::new(Some(Handle::new(
                 raw,
                 rk_npu_attention_f16_cache_free,
                 "KV cache",
-            )?),
+            )?)),
+            rk3562_cache: None,
+            cpu_cache: None,
             query_heads,
             kv_heads,
             dimension,
             tile: cfg.kv_tile as usize,
             lut_exp: cfg.flags & RK_NPU_ATTENTION_F16_STABLE_SOFTMAX != 0
                 && std::env::var_os("RK_NPU_ATTN_LUT_EXP").is_none_or(|v| v == "1"),
+            softmax_scale,
             owner: self.clone(),
         })
     }
@@ -925,6 +1154,12 @@ impl Backend {
         let mut b = self.0.lock().unwrap();
         let keys: Vec<_> = b.material.keys().copied().collect();
         for (index, key) in keys.iter().copied().enumerate() {
+            #[cfg(rknpu_soc_rk3562)]
+            if key.3 == 0 {
+                // RK3562's specialized packed W4/W8A8 runner consumes the
+                // per-layer weights directly and has no generic workspace.
+                continue;
+            }
             if b.options.tune_search && !b.work.contains_key(&(key, m)) {
                 eprintln!(
                     "Tuning shapes {}/{}: domain={} W{} M={m} K={} N={} Ktile={}",
@@ -1138,6 +1373,7 @@ impl BackendInner {
             .join(format!("w{bits}-m{m}-k{k}-n{n}-kt{kt}{identity}.tune"));
         Ok(Some(CString::new(path.as_os_str().as_encoded_bytes())?))
     }
+    #[cfg(not(rknpu_soc_rk3562))]
     fn w8_partition(&mut self, k: usize, n: usize) -> Result<usize> {
         if let Some(&tile) = self.w8_partitions.get(&(k, n)) {
             return Ok(tile);
@@ -1579,7 +1815,18 @@ impl Linear {
         Ok(true)
     }
     fn run_npu(&self, input: &[f32], output: &mut [f32], rows: usize, swiglu: bool) -> Result<()> {
-        let m = bucket(rows)?;
+        // The RK3562 packed runner takes any row count up to 256 and pads the
+        // tile to sixteens itself; rounding a 33-row prompt up to 64 would
+        // make the NPU compute the rows twice.
+        let m = if self.w8_rk3562.is_some() {
+            ensure!(
+                (1..=256).contains(&rows),
+                "linear batch must be within 1..256"
+            );
+            rows
+        } else {
+            bucket(rows)?
+        };
         let width = if swiglu { self.n() / 2 } else { self.n() };
         ensure!(
             input.len() >= rows * self.k() && output.len() >= rows * width,
@@ -1598,11 +1845,14 @@ impl Linear {
                 work.w8.as_ref().map(|handle| handle.raw),
             ))
         };
-        let (w4, w8) = if swiglu {
+        let (w4, w8) = if self.w8_rk3562.is_some() {
+            (None, None)
+        } else if swiglu {
             b.with_swiglu_work(self.key, m, handles)?
         } else {
             b.with_work(self.key, m, handles)?
         };
+        let rk3562_domain = b.domain.raw;
         // The backend lock keeps both the native plans and padding storage
         // alive through the synchronous call and output copy.
         let padding = &mut b.padding;
@@ -1616,7 +1866,25 @@ impl Linear {
         } else {
             (input.as_ptr(), output.as_mut_ptr())
         };
-        if let Some(weights) = &self.w4 {
+        if let Some(weights) = &self.w8_rk3562 {
+            check(
+                unsafe {
+                    rk_npu_rk3562_quant_f32_packed(
+                        rk3562_domain,
+                        m as i32,
+                        self.n() as i32,
+                        self.k() as i32,
+                        self.key.0 as i32,
+                        a,
+                        ptr::null(),
+                        weights.raw,
+                        self.w8_scales.as_ref().unwrap().as_ptr(),
+                        c,
+                    )
+                },
+                "RK3562 packed W4/W8A8 run",
+            )?;
+        } else if let Some(weights) = &self.w4 {
             let raw = w4.unwrap();
             let rc = unsafe {
                 if swiglu {
@@ -1661,6 +1929,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(not(rknpu_soc_rk3562))]
     #[ignore = "requires RK3588 NPU access"]
     fn w8_partition_skips_pruned_prefill_in_cache_only_mode() -> Result<()> {
         let _lock = crate::validation::BoardLock::acquire()?;
@@ -2025,7 +2294,7 @@ mod tests {
         check(
             unsafe {
                 rk_npu_attention_f16_cache_get_info(
-                    attention.cache.lock().unwrap().raw,
+                    attention.cache.lock().unwrap().as_ref().unwrap().raw,
                     &mut before,
                 )
             },
@@ -2035,13 +2304,21 @@ mod tests {
         attention.truncate(2)?;
         assert!(attention.truncate(3).is_err());
         assert_eq!(
-            unsafe { rk_npu_attention_f16_cache_truncate(attention.cache.lock().unwrap().raw, -1) },
+            unsafe {
+                rk_npu_attention_f16_cache_truncate(
+                    attention.cache.lock().unwrap().as_ref().unwrap().raw,
+                    -1,
+                )
+            },
             RK_NPU_ERR_PARAM
         );
         let mut after = rk_npu_attention_f16_cache_info::default();
         check(
             unsafe {
-                rk_npu_attention_f16_cache_get_info(attention.cache.lock().unwrap().raw, &mut after)
+                rk_npu_attention_f16_cache_get_info(
+                    attention.cache.lock().unwrap().as_ref().unwrap().raw,
+                    &mut after,
+                )
             },
             "KV info",
         )?;
@@ -2065,7 +2342,7 @@ mod tests {
                     rk_npu_attention_f16_run(
                         context,
                         workspace,
-                        attention.cache.lock().unwrap().raw,
+                        attention.cache.lock().unwrap().as_ref().unwrap().raw,
                         query.as_ptr(),
                         1,
                         1,
@@ -2246,6 +2523,145 @@ mod tests {
                     _ => 7,
                 }
             );
+        }
+        Ok(())
+    }
+
+    /// The RK3562 attention computes its short steps on the CPU from a host
+    /// copy of K/V and feeds the native cache only when a step goes back to
+    /// the NPU.  Every row is checked against a reference for the path that
+    /// took it, across prefill chunks, decode steps, the switch in both
+    /// directions, truncation and a reset.
+    #[test]
+    #[cfg(rknpu_soc_rk3562)]
+    #[ignore = "requires RK3562 NPU access"]
+    fn rk3562_attention_steps_match_reference_across_the_cpu_window() -> Result<()> {
+        use crate::npu::attention::cpu_attention;
+        use std::cell::Cell;
+        let _lock = crate::validation::BoardLock::acquire()?;
+        for (qh, kh, d, scale) in [
+            (14, 2, 64, 1.0 / 64.0f32.sqrt()),
+            (4, 1, 128, 1.0 / 128.0f32.sqrt()),
+        ] {
+            let cache = tempfile::tempdir()?;
+            let mut opts = options(cache.path())?;
+            // The native cache rounds reserve requests to 32 tokens.
+            opts.context = 1152;
+            let backend = Backend::new(&opts, 0)?;
+            let attention = backend.attention(qh, kh, d, scale)?;
+            // A model reserves before it runs; the native cache starts small.
+            attention.reserve(1136)?;
+            let count = 1136;
+            let q: Vec<f32> = (0..count * qh * d)
+                .map(|i| ((i * 17 % 257) as f32 - 128.0) * 0.013)
+                .collect();
+            let k: Vec<f32> = (0..count * kh * d)
+                .map(|i| ((i * 13 % 251) as f32 - 125.0) * 0.017)
+                .collect();
+            let v: Vec<f32> = (0..count * kh * d)
+                .map(|i| ((i * 7 % 241) as f32 - 120.0) * 0.011)
+                .collect();
+            let half = |x: f32| f16::from_f32(x).to_f32();
+            // The native attention reads every input rounded to F16.
+            let reference = |row: usize, keys: &[f32], values: &[f32], native: bool| {
+                let mut expected = vec![0.0; qh * d];
+                for h in 0..qh {
+                    let kv = h / (qh / kh);
+                    let mut scores: Vec<f32> = (0..=row)
+                        .map(|pos| {
+                            (0..d)
+                                .map(|j| {
+                                    let mut a = q[(row * qh + h) * d + j];
+                                    let mut b = keys[(pos * kh + kv) * d + j];
+                                    if native {
+                                        a = half(a);
+                                        b = half(b);
+                                    }
+                                    a * b * scale
+                                })
+                                .sum()
+                        })
+                        .collect();
+                    let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    for s in &mut scores {
+                        *s = (*s - maximum).exp();
+                    }
+                    let denominator: f32 = scores.iter().sum();
+                    for j in 0..d {
+                        expected[h * d + j] = scores
+                            .iter()
+                            .enumerate()
+                            .map(|(pos, s)| {
+                                let value = values[(pos * kh + kv) * d + j];
+                                s / denominator * if native { half(value) } else { value }
+                            })
+                            .sum();
+                    }
+                }
+                expected
+            };
+            let mut output = vec![0.0; count * qh * d];
+            // Rows checked, and of them the rows the native path took.
+            let (rows_checked, native_rows) = (Cell::new(0), Cell::new(0));
+            let mut step = |attention: &Attention, rows: usize, position: usize| -> Result<usize> {
+                attention
+                    .run(
+                        &q[position * qh * d..(position + rows) * qh * d],
+                        &k[position * kh * d..(position + rows) * kh * d],
+                        &v[position * kh * d..(position + rows) * kh * d],
+                        &mut output[position * qh * d..(position + rows) * qh * d],
+                        rows,
+                        position,
+                    )
+                    .with_context(|| format!("attention run rows={rows} position={position}"))?;
+                let native = !cpu_attention(rows, position);
+                for row in position..position + rows {
+                    compare(
+                        &output[row * qh * d..(row + 1) * qh * d],
+                        &reference(row, &k, &v, native),
+                        if native { 0.02 } else { 1e-3 },
+                    );
+                }
+                Ok(if native { rows } else { 0 })
+            };
+            let mut steps = |attention: &Attention, steps: &[(usize, usize)]| -> Result<()> {
+                for &(rows, position) in steps {
+                    rows_checked.set(rows_checked.get() + rows);
+                    native_rows.set(native_rows.get() + step(attention, rows, position)?);
+                }
+                Ok(())
+            };
+            steps(&attention, &[(33, 0), (32, 33), (64, 65)])?;
+            // Decode through the switch to the native cache at 512 keys.
+            steps(
+                &attention,
+                &(129..531).map(|position| (1, position)).collect::<Vec<_>>(),
+            )?;
+            // Prefill chunks stay on the CPU until a chunk costs more than the
+            // native step; the first native chunk tops the cache up from the
+            // host copy.
+            steps(&attention, &[(64, 531)])?;
+            // A cut between what the host copy and the native cache hold
+            // leaves the native cache alone.
+            attention.truncate(560)?;
+            steps(
+                &attention,
+                &(560..1136)
+                    .step_by(64)
+                    .map(|position| (64, position))
+                    .collect::<Vec<_>>(),
+            )?;
+            assert_eq!((rows_checked.get(), native_rows.get()), (1171, 147));
+            // Back inside the window, and to a prefix neither copy reaches.
+            attention.truncate(300)?;
+            steps(&attention, &[(1, 300), (64, 301)])?;
+            attention.truncate(17)?;
+            steps(&attention, &[(1, 17)])?;
+            attention.reset()?;
+            steps(&attention, &[(33, 0)])?;
+            attention.truncate(5)?;
+            steps(&attention, &[(1, 5)])?;
+            assert_eq!((rows_checked.get(), native_rows.get()), (1271, 147));
         }
         Ok(())
     }

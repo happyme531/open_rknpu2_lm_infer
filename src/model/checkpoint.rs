@@ -236,6 +236,8 @@ pub struct QuantLoader {
     pub store: TensorStore,
     quant: Value,
     c4: Option<HashMap<String, u32>>,
+    float_w8: bool,
+    float_w4: bool,
     metadata_files: Vec<PathBuf>,
 }
 
@@ -279,6 +281,56 @@ fn transpose_codes(codes: &mut [i8], n: usize, read: impl Fn(usize, usize) -> i8
         });
 }
 
+fn quantize_float(values: &[f32], n: usize, k: usize, bits: u32) -> Result<QuantMatrix> {
+    ensure!(
+        n > 0 && k > 0 && values.len() == n * k,
+        "invalid floating weight shape"
+    );
+    ensure!(
+        values.iter().all(|value| value.is_finite()),
+        "nonfinite floating weight"
+    );
+    ensure!(
+        bits == 4 || bits == 8,
+        "unsupported experimental float quantization"
+    );
+    let max_code = if bits == 4 { 7.0 } else { 127.0 };
+    let min_code = if bits == 4 { -8.0 } else { -127.0 };
+    let mut scales = vec![0.0f32; n];
+    let mut exact_scales = vec![0.0f64; n];
+    for row in 0..n {
+        let start = row * k;
+        let max_abs = values[start..start + k]
+            .iter()
+            .fold(0.0f32, |max, value| max.max(value.abs()));
+        exact_scales[row] = if max_abs > 0.0 {
+            f64::from(max_abs) / f64::from(max_code)
+        } else {
+            1.0f64
+        };
+        scales[row] = exact_scales[row] as f32;
+    }
+    let mut codes = vec![0i8; k * n];
+    codes
+        .par_chunks_mut(n)
+        .enumerate()
+        .for_each(|(ki, out_row)| {
+            for ni in 0..n {
+                out_row[ni] = (f64::from(values[ni * k + ki]) / exact_scales[ni])
+                    .round()
+                    .clamp(f64::from(min_code), f64::from(max_code))
+                    as i8;
+            }
+        });
+    Ok(QuantMatrix {
+        bits,
+        k,
+        n,
+        codes,
+        scales,
+    })
+}
+
 impl QuantLoader {
     pub fn open(directory: &Path, config: &Value) -> Result<Self> {
         let store = TensorStore::open(directory)?;
@@ -307,6 +359,8 @@ impl QuantLoader {
                 store,
                 quant: Value::Null,
                 c4: Some(bits),
+                float_w8: false,
+                float_w4: false,
                 metadata_files: vec![
                     directory.join("config.json"),
                     directory.join("bitwidth_manifest.json"),
@@ -322,6 +376,9 @@ impl QuantLoader {
                 store,
                 quant: Value::Null,
                 c4: None,
+                float_w8: config["model_type"].as_str() == Some("qwen2"),
+                float_w4: config["model_type"].as_str() == Some("qwen2")
+                    && std::env::var("XR_EXPERIMENTAL_FLOAT_W4").as_deref() == Ok("1"),
                 metadata_files: vec![directory.join("config.json")],
             });
         }
@@ -363,10 +420,12 @@ impl QuantLoader {
         self.c4.as_ref().map_or_else(
             || {
                 self.store.contains(&format!("{module}.weight_packed"))
-                    || self
-                        .store
-                        .get(&format!("{module}.weight"))
-                        .is_ok_and(|tensor| !tensor.floating())
+                    || ((self.float_w8 || self.float_w4)
+                        && module != "lm_head"
+                        && self
+                            .store
+                            .get(&format!("{module}.weight"))
+                            .is_ok_and(|tensor| tensor.floating()))
             },
             |bits| bits.contains_key(module),
         )
@@ -406,10 +465,27 @@ impl QuantLoader {
     }
     pub fn new(store: TensorStore, config: &Value) -> Result<Self> {
         let quant = config["quantization_config"].clone();
+        if quant.is_null() && config["model_type"].as_str() == Some("qwen2") {
+            ensure!(
+                store.tensors.values().all(Tensor::floating),
+                "Qwen2 checkpoint without quantization_config must contain only floating tensors"
+            );
+            return Ok(Self {
+                store,
+                quant: Value::Null,
+                c4: None,
+                float_w8: true,
+                float_w4: std::env::var("XR_EXPERIMENTAL_FLOAT_W4").as_deref() == Ok("1"),
+                metadata_files: Vec::new(),
+            });
+        }
         ensure!(
             quant["quant_method"] == "compressed-tensors"
                 && quant["quantization_status"] == "compressed",
-            "expected a compressed-tensors compressed checkpoint"
+            "expected a compressed-tensors compressed checkpoint (model_type={:?}, quant_method={:?}, status={:?})",
+            config["model_type"],
+            quant["quant_method"],
+            quant["quantization_status"]
         );
         for key in ["sparsity_config", "transform_config"] {
             let v = &quant[key];
@@ -430,6 +506,8 @@ impl QuantLoader {
             store,
             quant,
             c4: None,
+            float_w8: false,
+            float_w4: false,
             metadata_files: Vec::new(),
         })
     }
@@ -472,6 +550,14 @@ impl QuantLoader {
                 .copied()
                 .with_context(|| format!("unquantized C4 module: {module}"));
         }
+        if self.float_w8 || self.float_w4 {
+            let weight = self.store.get(&format!("{module}.weight"))?;
+            ensure!(
+                weight.floating(),
+                "unquantized linear must be floating: {module}"
+            );
+            return Ok(if self.float_w4 { 4 } else { 8 });
+        }
         let s = self.scheme(module)?;
         let bits = s["weights"]["num_bits"]
             .as_u64()
@@ -489,13 +575,15 @@ impl QuantLoader {
         ensure!(n > 0 && k > 0, "invalid linear dimensions");
         let bits = self.bits(module)?;
         ensure!(
-            !self.store.contains(&format!("{module}.bias")),
-            "linear bias is unsupported: {module}"
-        );
-        ensure!(
             !self.store.contains(&format!("{module}.weight_g_idx")),
             "weight_g_idx/actorder unsupported: {module}"
         );
+        if self.float_w8 || self.float_w4 {
+            let weight = self.store.get(&format!("{module}.weight"))?;
+            weight.require_shape(&[n, k], module)?;
+            let values = weight.floats()?;
+            return quantize_float(&values, n, k, if self.float_w4 { 4 } else { 8 });
+        }
         let scale = self.store.get(&format!("{module}.weight_scale"))?;
         scale.require_shape(&[n, 1], "weight_scale")?;
         let scales = scale.floats()?;
@@ -622,6 +710,25 @@ pub fn concatenate(mut matrices: Vec<QuantMatrix>) -> Result<QuantMatrix> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_w8_quantization_is_symmetric_per_output_channel() -> Result<()> {
+        let matrix = quantize_float(&[0.0, 1.0, -2.0, 0.5, 0.0, 0.0], 2, 3, 8)?;
+        assert_eq!(matrix.bits, 8);
+        assert_eq!(matrix.scales, [2.0 / 127.0, 0.5 / 127.0]);
+        assert_eq!(matrix.codes, [0, 127, 64, 0, -127, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn floating_w4_quantization_uses_signed_nibble_range() -> Result<()> {
+        let matrix = quantize_float(&[0.0, 1.0, -2.0, 0.5, 0.0, 0.0], 2, 3, 4)?;
+        assert_eq!(matrix.bits, 4);
+        assert_eq!(matrix.scales, [2.0 / 7.0, 0.5 / 7.0]);
+        assert_eq!(matrix.codes, [0, 7, 4, 0, -7, 0]);
+        assert!(matrix.codes.iter().all(|&code| (-8..=7).contains(&code)));
+        Ok(())
+    }
 
     #[test]
     fn checkpoint_without_quantization_requires_floating_tensors() -> Result<()> {

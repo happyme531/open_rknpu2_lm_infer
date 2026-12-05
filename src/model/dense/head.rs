@@ -22,12 +22,16 @@ impl Dense {
             "head_input",
             &self.work.batches[0].normalized[..self.weights.geometry.h],
         )?;
-        self.weights.head.run(
-            &self.work.cpu,
-            &self.work.batches[0].normalized[..self.weights.geometry.h],
-            &mut self.work.logits,
-            1,
-        )?;
+        let input = &self.work.batches[0].normalized[..self.weights.geometry.h];
+        if !self
+            .weights
+            .head
+            .run_int8(&self.work.cpu, input, &mut self.work.logits)?
+        {
+            self.weights
+                .head
+                .run(&self.work.cpu, input, &mut self.work.logits, 1)?;
+        }
         if self.weights.logits_scaling != 1.0 {
             for value in &mut self.work.logits {
                 *value /= self.weights.logits_scaling;

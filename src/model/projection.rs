@@ -199,8 +199,29 @@ impl Linear {
 }
 
 pub(crate) struct Projection {
-    parts: Vec<(Linear, usize)>,
+    parts: Vec<(Linear, usize, Vec<f32>)>,
     width: usize,
+}
+
+fn bias_for(loader: &QuantLoader, name: &str, width: usize) -> Result<Vec<f32>> {
+    let path = format!("{name}.bias");
+    if loader.store.contains(&path) {
+        let bias = loader.store.get(&path)?;
+        bias.require_shape(&[width], &path)?;
+        bias.floats()
+    } else {
+        Ok(vec![0.0; width])
+    }
+}
+
+fn add_bias(output: &mut [f32], rows: usize, width: usize, bias: &[f32]) {
+    debug_assert_eq!(output.len(), rows * width);
+    debug_assert_eq!(bias.len(), width);
+    for row in output.chunks_exact_mut(width) {
+        for (value, offset) in row.iter_mut().zip(bias) {
+            *value += offset;
+        }
+    }
 }
 
 impl Projection {
@@ -213,7 +234,11 @@ impl Projection {
         let mut parts = Vec::new();
         let mut width = 0;
         for (name, n) in modules {
-            parts.push((Linear::floating(backend, store, &name, n, k)?, width));
+            parts.push((
+                Linear::floating(backend, store, &name, n, k)?,
+                width,
+                vec![0.0; n],
+            ));
             width += n;
         }
         Ok(Self { parts, width })
@@ -224,7 +249,7 @@ impl Projection {
         } else {
             self.parts
                 .iter()
-                .map(|(linear, _)| linear.n())
+                .map(|(linear, _, _)| linear.n())
                 .max()
                 .unwrap_or(0)
         }
@@ -245,6 +270,7 @@ impl Projection {
                 result.parts.push((
                     Linear::load(backend, loader, cpu, &name, n, k)?,
                     result.width,
+                    bias_for(loader, &name, n)?,
                 ));
                 result.width += n;
             }
@@ -281,7 +307,16 @@ impl Projection {
             })?;
             let n = matrix.n;
             let linear = backend.load(matrix, Some(Box::new(reload)))?;
-            result.parts.push((linear.into(), result.width));
+            // The loader combines same-bit matrices into one NPU call, so keep
+            // each bias alongside the corresponding concatenated output range.
+            let biases = group
+                .iter()
+                .map(|(name, n)| bias_for(loader, name, *n))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            result.parts.push((linear.into(), result.width, biases));
             result.width += n;
             first = last;
         }
@@ -313,15 +348,20 @@ impl Projection {
             "projection suffix shape mismatch"
         );
         if self.parts.len() - first == 1 {
-            return self.parts[first].0.run(input, output, rows);
+            let (linear, _, bias) = &self.parts[first];
+            linear.run(input, output, rows)?;
+            add_bias(output, rows, width, bias);
+            return Ok(());
         }
-        for (linear, offset) in &self.parts[first..] {
+        for (linear, offset, bias) in &self.parts[first..] {
             let offset = offset - base;
             let n = linear.n();
             if rows == 1 {
                 linear.run(input, &mut output[offset..offset + n], 1)?;
+                add_bias(&mut output[offset..offset + n], 1, n, bias);
             } else {
                 linear.run(input, &mut scratch[..rows * n], rows)?;
+                add_bias(&mut scratch[..rows * n], rows, n, bias);
                 for r in 0..rows {
                     output[r * width + offset..r * width + offset + n]
                         .copy_from_slice(&scratch[r * n..(r + 1) * n]);
@@ -332,7 +372,7 @@ impl Projection {
     }
     #[allow(dead_code, reason = "Used by continuous-batching models.")]
     pub(crate) fn prepare_swiglu(&self, buckets: &[usize]) -> Result<()> {
-        if let [(Linear::Quantized(linear), _)] = self.parts.as_slice() {
+        if let [(Linear::Quantized(linear), _, _)] = self.parts.as_slice() {
             linear.prepare_swiglu(buckets)?;
         }
         Ok(())

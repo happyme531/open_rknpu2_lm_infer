@@ -64,8 +64,14 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("third_party/perfetto-v58.2"));
     let mut native = cmake::Config::new(&root);
+    let soc = env::var("RK_NPU_SOC").unwrap_or_else(|_| "rk3588".to_string());
+    println!("cargo:rustc-check-cfg=cfg(rknpu_soc_rk3562)");
+    if soc == "rk3562" {
+        println!("cargo:rustc-cfg=rknpu_soc_rk3562");
+    }
     native
         .profile("Release")
+        .define("RK_NPU_SOC", &soc)
         .define("BUILD_TESTING", "OFF")
         .define("RK_NPU_ENABLE_TRACE", if trace { "ON" } else { "OFF" });
     if trace {

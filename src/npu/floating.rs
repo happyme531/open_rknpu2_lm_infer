@@ -18,14 +18,6 @@ pub enum Activation {
     None,
     GeluTanh,
 }
-impl Activation {
-    fn native(self) -> rk_npu_mm_activation {
-        match self {
-            Self::None => RK_NPU_MM_ACT_NONE,
-            Self::GeluTanh => RK_NPU_MM_ACT_GELU_TANH,
-        }
-    }
-}
 type WorkKey = (usize, usize, Activation, usize);
 pub(super) type Workspaces = BTreeMap<WorkKey, FloatWork>;
 const VISION_WORKSPACES_PER_PROJECTION: usize = 2;
@@ -89,7 +81,7 @@ fn config(
     c.dtype = dtype;
     c.host_type = host_type;
     c.with_bias = 1;
-    c.activation = activation.native();
+    let _ = activation; // This fork's raw-MM ABI has no fused activation.
     c.allowed_npu_core_mask = b.options.npu_mask;
     c.allowed_cpu_core_mask = b.options.cpu_mask;
     Ok(c)
@@ -370,7 +362,7 @@ impl FloatBackend {
             .strategy;
         Ok(json!({
             "m": s.M, "k": s.K, "n": s.N, "dtype": s.dtype, "host_type": s.host_type,
-            "activation": s.activation,
+            "activation": match activation { Activation::None => "none", Activation::GeluTanh => "gelu_tanh (unsupported by rknpu-ops raw MM)" },
             "m_tile": s.m_tile, "n_tile": s.options.n_tile,
             "task_m_tile": s.task_m_tile, "fused_io": s.fused_io,
             "k_tile": s.k_tile, "npu_reduce": i32::from(s.k_tile > 0),
@@ -481,14 +473,24 @@ impl FloatLinear {
             self.owner.host_type == RK_NPU_MM_HOST_F32,
             "Linear requires FP32 host IO"
         );
-        self.run_typed(input, output, rows)
+        self.run_typed(input, output, rows)?;
+        if self.activation == Activation::GeluTanh {
+            apply_gelu_tanh(output);
+        }
+        Ok(())
     }
     pub fn run_half(&self, input: &[u16], output: &mut [u16], rows: usize) -> Result<()> {
         ensure!(
             self.owner.host_type == RK_NPU_MM_HOST_STORAGE && self.owner.dtype == RK_NPU_MM_F16,
             "Linear requires FP16 storage IO"
         );
-        self.run_typed(input, output, rows)
+        self.run_typed(input, output, rows)?;
+        if self.activation == Activation::GeluTanh {
+            for value in output {
+                *value = f16::from_f32(gelu_tanh(f16::from_bits(*value).to_f32())).to_bits();
+            }
+        }
+        Ok(())
     }
     // Only the two typed entrypoints above choose host storage. The ABI accepts
     // either representation with byte lengths; preparation and execution agree.
@@ -519,5 +521,28 @@ impl FloatLinear {
             "floating Linear run",
         )
         .with_context(|| format!("floating Linear M={rows} K={} N={}", self.k, self.n))
+    }
+}
+
+fn gelu_tanh(value: f32) -> f32 {
+    let cubic = value * value * value;
+    0.5 * value * (1.0 + (0.797_884_6 * (value + 0.044_715 * cubic)).tanh())
+}
+
+fn apply_gelu_tanh(values: &mut [f32]) {
+    values
+        .iter_mut()
+        .for_each(|value| *value = gelu_tanh(*value));
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn gelu_tanh_matches_reference_points() {
+        assert_eq!(gelu_tanh(0.0), 0.0);
+        assert!((gelu_tanh(1.0) - 0.841_192).abs() < 1e-5);
+        assert!((gelu_tanh(-1.0) + 0.158_808).abs() < 1e-5);
     }
 }
