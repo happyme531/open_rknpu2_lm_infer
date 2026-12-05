@@ -75,16 +75,14 @@ Measured with two complete coding requests from Arena-Hard-v2, containing 498 an
 
 ### MiniCPM5-15B-A2.5B (W4A8-Mixed, DSpark 3)
 
-Both RK3588 boards ran at 1 GHz NPU, 2.256 GHz on the big CPU cores, and 2.112 GHz DDR. Both used board-specific tuning caches, ctx-size 4352, ubatch 128, one prefill lane, and greedy generation. DSpark used the matching FP16 draft with up to three proposals per round. Streaming used a local GM7 NVMe SSD, O_DIRECT, prefetch, and 16 hot expert slots per layer with full top-16 routing.
+The benchmark uses two coding requests (zero-based rows 247 and 222). A thank-you was added to the short prompt, and 20 blank lines were removed from the long prompt, yielding exactly 512 and 4096 tokens after applying the chat template. [Arena-Hard-v2](https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/eval_datasets/arena-hard-v2.jsonl)
 
-The two coding prompts come from [Arena-Hard-v2](https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/eval_datasets/arena-hard-v2.jsonl) (zero-based rows 247 and 222). The short prompt ends with a thank-you, and 20 blank lines were removed from the long prompt to reach exactly 512 and 4096 tokens after chat templating. Each case ran twice in separate processes, generating 129 tokens per run. Decode counts the 128 tokens after the first output. Prefill includes draft context preparation and the first output-head call. Decode includes drafting, verification, and commit. The table shows the mean ± sample standard deviation. The resident and streaming results come from different boards.
-
-| No. | Expert mode and board | Prompt tokens | Prefill (tok/s) | Decode128 (tok/s) |
-| --- | --- | ---: | ---: | ---: |
-| 1 | Resident · Firefly ITX-3588J 32 GB | 512 | 82.179 ± 0.443 | 15.512 ± 0.142 |
-| 2 | Resident · Firefly ITX-3588J 32 GB | 4096 | 74.251 ± 0.274 | 11.347 ± 0.022 |
-| 3 | SSD streaming · H88K 8 GB | 512 | 41.978 ± 1.099 | 4.937 ± 0.168 |
-| 4 | SSD streaming · H88K 8 GB | 4096 | 49.428 ± 0.186 | 4.666 ± 0.237 |
+| No. | Expert mode | Prompt tokens | Prefill (tok/s) | Decode128 (tok/s) | Peak process RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Fully resident | 512 | 82.179 ± 0.443 | 15.512 ± 0.142 | 9.71 |
+| 2 | Fully resident | 4096 | 74.251 ± 0.274 | 11.347 ± 0.022 | 9.92 |
+| 3 | Streaming | 512 | 41.978 ± 1.099 | 4.937 ± 0.168 | 4.70 |
+| 4 | Streaming | 4096 | 49.428 ± 0.186 | 4.666 ± 0.237 | 4.95 |
 
 <details>
 <summary>Historical benchmark results</summary>
@@ -133,7 +131,7 @@ Qwen3/Qwen3.5 PPL was remeasured on 2026-10-25 using the first 32 independent 51
 | qwen3 | [Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | qwen3_5 / qwen3_5_text | [Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | qwen3_5_moe (text component only) / qwen3_5_moe_text |  |
-| minicpm5_moe | [MiniCPM5-15B-A2.5B-Midtrain](https://huggingface.co/ml-resources/MiniCPM5-15B-A2.5B-Midtrain) · BF16 checkpoint layout, CPU projections and native NPU attention. Verified with a synthetic checkpoint. |
+| minicpm5_moe | [MiniCPM5-15B-A2.5B-W4A8-Mixed-QQQ-SQ-RK3588](https://huggingface.co/happyme531/MiniCPM5-15B-A2.5B-W4A8-Mixed-QQQ-SQ-RK3588) |
 | minicpmv4_7 (text component only) | [MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588](https://huggingface.co/happyme531/MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588) (text only) |
 | llama | [MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | granite | [Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588](https://huggingface.co/happyme531/Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588) |
@@ -227,8 +225,6 @@ EXPERT_STORE=/path/to/expert-store # A fast drive connected via M.2 PCIe 3.0 x4 
 Streaming mode requires `--expert-store`. The first startup prepares packed NPU records from the checkpoint, requiring extra time and disk space; subsequent runs reuse a matching expert store. Expert records for the tested MiniCPM-V 4.7 35B-A3B checkpoint occupy approximately 15.2 GiB, in addition to the original model files. Actual disk use depends on the model.
 
 `--expert-cache-percent` controls the percentage of routed experts to cache and defaults to `8`. A larger cache reduces disk reads and improves performance at the cost of more memory.
-
-MiniCPM5 MoE uses the same expert store and enables next-layer expert prefetch by default. Streaming requires a compressed-tensors checkpoint with symmetric per-channel W4 weights and dynamic per-token A8 for every routed gate/up/down projection. BF16 checkpoints continue to run in resident mode with floating weights.
 
 ### Prefix Caching
 

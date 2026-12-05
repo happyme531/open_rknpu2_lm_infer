@@ -42,7 +42,7 @@ GitHub runner 没有 RK3588 NPU。3项硬件测试、完整模型数值与性能
 
 ## 按模型家族构建交付版本
 
-默认构建启用 Qwen3、Llama、Granite、Qwen3.5 和 MiniCPM-V 4.7 五个家族，GitHub Release 使用同一默认配置。Cargo features 只选择目标模型家族；共享算子、视觉处理和推测解码公共模块统一编译。features 是叠加开关，因此单家族构建必须使用 `--no-default-features`。
+默认构建启用 Qwen3、Llama、Granite、Qwen3.5、MiniCPM-V 4.7 和 MiniCPM5 MoE 六个家族，GitHub Release 使用同一默认配置。Cargo features 选择目标模型家族。Qwen3.5 和 MiniCPM-V 4.7 启用视觉编码器，MiniCPM5 MoE 只依赖共享文本解码器。features 是叠加开关，因此单家族构建必须使用 `--no-default-features`。
 
 ```sh
 cargo build --release --locked --no-default-features --features model-qwen3 --bin open_rknpu2_lm_infer
@@ -50,17 +50,18 @@ target/release/open_rknpu2_lm_infer models
 python3 scripts/package_release.py --binary target/release/open_rknpu2_lm_infer --models qwen3 --output dist
 ```
 
-| 家族 | Cargo feature | config.json 的 model_type |
-|---|---|---|
-| Qwen3 | `model-qwen3` | `qwen3` |
-| Llama | `model-llama` | `llama` |
-| Granite | `model-granite` | `granite` |
-| Qwen3.5 | `model-qwen35` | `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text` |
-| MiniCPM-V 4.7 | `model-minicpmv47` | `minicpmv4_7` |
+| 序号 | 家族 | Cargo feature | config.json 的 model_type |
+| --- | --- | --- | --- |
+| 1 | Qwen3 | `model-qwen3` | `qwen3` |
+| 2 | Llama | `model-llama` | `llama` |
+| 3 | Granite | `model-granite` | `granite` |
+| 4 | Qwen3.5 | `model-qwen35` | `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text` |
+| 5 | MiniCPM-V 4.7 | `model-minicpmv47` | `minicpmv4_7` |
+| 6 | MiniCPM5 MoE | `model-minicpm5-moe` | `minicpm5_moe` |
 
-多个家族用逗号组合，例如 `--features model-qwen35,model-qwen3`。没有独立的架构、视觉或草稿功能开关；MTP、DFlash/DSpark 是否适用于当前模型，由模型适配、checkpoint 和运行参数决定。Qwen3.5/MiniCPM 单家族版本同样可使用其已实现的推测解码路径。
+多个家族用逗号组合，例如 `--features model-qwen35,model-qwen3`。交付时以模型家族 feature 选择可用模型。MTP、DFlash/DSpark 是否适用于当前模型，由模型适配、checkpoint 和运行参数决定。Qwen3.5/MiniCPM 单家族版本同样可使用其已实现的推测解码路径。
 
-Qwen3.5 与 MiniCPM-V 4.7 共享 Qwen3.5 解码器架构，选择其中一个会编译这套实现，但不会注册另一个家族。MiniCPM-V 4.7 仍仅支持已实现的文本路径，不会因架构复用而启用尚未实现的视觉。Qwen3、Llama、Granite 同样共享 dense 解码器。
+Qwen3.5、MiniCPM-V 4.7 与 MiniCPM5 MoE 共享文本解码器，各自注册对应的模型家族。MiniCPM-V 4.7 支持 SigLIP 图像编码，MiniCPM5 MoE 支持文本推理和匹配的 DSpark 草稿。Qwen3、Llama、Granite 共享 dense 解码器。
 
 模型条件编译集中在模块入口、注册表和模型专属测试工具。共享的 NPU/CPU 算子、投影、专家调度和预填充接口不枚举模型家族；`image` 依赖及 GDN/KDA CPU 内核统一编译。没有消费者的实现由链接器按可达性裁剪，最终体积需以实际产物为准。模型注册表只包含已启用的家族，运行时在加载 tokenizer、权重和设备前拒绝其他家族。
 
