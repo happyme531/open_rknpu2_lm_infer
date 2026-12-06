@@ -7,6 +7,27 @@ pub struct Cpu {
     pub pool: Arc<ThreadPool>,
 }
 
+/// Work of at most this many floats runs on the calling thread instead of
+/// the pool on the RK3562: waking the pool costs more than the work itself
+/// there.  A 33-row step of Qwen2.5-0.5B spends 11 ms in norm, RoPE and the
+/// residual on one thread against 19 ms over the pool; a 128-row step is
+/// faster over the pool.
+#[cfg(rknpu_soc_rk3562)]
+const CALLER_ELEMENTS: usize = 64 * 1024;
+
+#[inline]
+fn on_caller_thread(elements: usize) -> bool {
+    #[cfg(rknpu_soc_rk3562)]
+    {
+        elements <= CALLER_ELEMENTS
+    }
+    #[cfg(not(rknpu_soc_rk3562))]
+    {
+        let _ = elements;
+        false
+    }
+}
+
 #[inline]
 fn square_sum(x: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
@@ -165,8 +186,10 @@ impl Cpu {
     }
     pub fn norm(&self, x: &[f32], y: &mut [f32], weight: &[f32], epsilon: f32) {
         let width = weight.len();
-        if x.len() == width {
-            norm_row(x, y, weight, epsilon);
+        if x.len() == width || on_caller_thread(x.len()) {
+            for (y, x) in y.chunks_exact_mut(width).zip(x.chunks_exact(width)) {
+                norm_row(x, y, weight, epsilon);
+            }
         } else {
             self.pool.install(|| {
                 y.par_chunks_mut(width)
@@ -176,7 +199,7 @@ impl Cpu {
         }
     }
     pub fn add(&self, y: &mut [f32], x: &[f32]) {
-        if y.len() <= 16384 {
+        if y.len() <= 16384 || on_caller_thread(y.len()) {
             add_chunk(y, x);
         } else {
             self.pool.install(|| {
@@ -254,7 +277,7 @@ impl Cpu {
                 i += 1;
             }
         };
-        if x.len() <= 4096 {
+        if x.len() <= 4096 || on_caller_thread(x.len()) {
             for (head, p) in x.chunks_mut(d).enumerate() {
                 run(head, p);
             }
