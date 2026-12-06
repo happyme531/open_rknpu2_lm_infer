@@ -2,11 +2,13 @@
 
 # open_rknpu2_lm_infer
 
-**完全开源的高性能 RK3588 NPU 大模型推理引擎**
+**面向瑞芯微 NPU 的开源大模型推理引擎**
+
+下方上游性能数据针对 RK3588；本分支另含实验性的 RK3562 移植。
 
 ![License](https://img.shields.io/badge/license-AGPL--3.0-blue)
 ![Rust](https://img.shields.io/badge/rust-1.95-orange)
-![Platform](https://img.shields.io/badge/platform-RK3588-green)
+![Platform](https://img.shields.io/badge/platform-RK3588%20%7C%20RK3562%20experimental-green)
 
 [![Proudly Vibe Coded - Plasma Mix](https://vibecoded.fyi/badges/flat/main/proudly-vibe-coded-plasma-mix.svg)](https://vibecoded.fyi/)
 [![Coded with Codex](https://vibecoded.fyi/badges/flat/agents/codex.svg)](https://vibecoded.fyi/)
@@ -102,6 +104,20 @@
 
 </details>
 
+## 实验性 RK3562 移植
+
+本分支增加了 `Qwen2.5-0.5B-Instruct` 的 RK3562 推理路径，NPU 算子由配套的
+[`piaozhiye/rknpu-ops`](https://github.com/piaozhiye/rknpu-ops) 提供。该移植在
+RK3562 AIOT LP4X V10 板上完成验证，名义 W8A8 配置包含输出词头。与 RKLLM 1.3.1
+进行三轮首包对比，首段响应时间降低 14.6%～19.7%；SSE 文本片段速率在 47-token
+提示词下高 13.5%，在 1,912-token 提示词下高 22.1%。这些数据只适用于本次模型和
+板卡，不能与上方 RK3588 数据混用，也不代表所有模型的性能保证。
+
+对比使用相同的序列化提示词，CPU/NPU 频率分别为 2.016 GHz / 1.0 GHz；DDR 使用板端
+固定的 1.332 GHz 档位。两种引擎的转换和量化实现不同，因此名义 W8A8 相同并不表示
+量化后的张量完全相同。实现范围与汇总数据见本仓库的
+[RK3562 移植说明](https://github.com/piaozhiye/open_rknpu2_lm_infer#experimental-rk3562-port)。
+
 ## Perplexity
 
 | 模型 | rknn-llm W8A8 | open_rknpu2_lm_infer 混合量化 | PPL 变化（越低越好） |
@@ -129,7 +145,7 @@ Qwen3/Qwen3.5 PPL 于 2026-10-25 重测，使用 WikiText-2 raw test 的前 32 �
 
 ## 快速开始
 
-你需要一个 Linux 系统的 RK3588 设备。目前版本只支持原厂`rknpu2`内核驱动，且版本必须>=0.9.6。
+下面的预编译版本和快速开始命令面向 Linux RK3588 及版本不低于 0.9.6 的原厂 `rknpu2` 内核驱动。实验性 RK3562 移植需要针对目标环境从源码构建，不适用下方 RK3588 预编译版本的使用步骤。
 使用root权限运行以下命令检查驱动版本:
 ```bash
 > cat /sys/kernel/debug/rknpu/version

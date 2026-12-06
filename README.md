@@ -2,11 +2,13 @@
 
 # open_rknpu2_lm_infer
 
-**A fully open-source, high-performance LLM inference engine for the RK3588 NPU**
+**An open-source LLM inference engine for Rockchip NPUs**
+
+The upstream performance results below are for RK3588; this fork also contains an experimental RK3562 port.
 
 ![License](https://img.shields.io/badge/license-AGPL--3.0-blue)
 ![Rust](https://img.shields.io/badge/rust-1.95-orange)
-![Platform](https://img.shields.io/badge/platform-RK3588-green)
+![Platform](https://img.shields.io/badge/platform-RK3588%20%7C%20RK3562%20experimental-green)
 
 [![Proudly Vibe Coded - Plasma Mix](https://vibecoded.fyi/badges/flat/main/proudly-vibe-coded-plasma-mix.svg)](https://vibecoded.fyi/)
 [![Coded with Codex](https://vibecoded.fyi/badges/flat/agents/codex.svg)](https://vibecoded.fyi/)
@@ -102,6 +104,24 @@ Measured with two complete coding requests from Arena-Hard-v2, containing 498 an
 
 </details>
 
+## Experimental RK3562 port
+
+This fork adds an RK3562 path for `Qwen2.5-0.5B-Instruct`, using the companion
+[`piaozhiye/rknpu-ops`](https://github.com/piaozhiye/rknpu-ops) repository for
+the NPU operators. The port was validated on an RK3562 AIOT LP4X V10 board with
+the output head included in the nominal W8A8 configuration. In a three-round
+comparison against RKLLM 1.3.1, first-response latency was 14.6–19.7% lower;
+SSE text-fragment throughput was 13.5% higher for a 47-token prompt and 22.1%
+higher at a 1,912-token prompt. These are measurements for this model and board,
+not the RK3588 results above or a general performance guarantee.
+
+The comparison used the same serialized prompts and CPU/NPU frequencies
+(2.016 GHz / 1.0 GHz; DDR at the board's fixed 1.332 GHz setting). The two
+engines use different conversion and quantization implementations, so matching
+the nominal W8A8 precision does not mean their quantized tensors are identical.
+See the [RK3562 port section in this repository](https://github.com/piaozhiye/open_rknpu2_lm_infer#experimental-rk3562-port)
+for the implementation scope and summary results.
+
 ## Perplexity
 
 | Model | rknn-llm W8A8 | open_rknpu2_lm_infer mixed quantization | PPL change (lower is better) |
@@ -129,7 +149,7 @@ The engine supports models in the compressed-tensors format with W4A8 or W8A8 li
 
 ## Quick Start
 
-You need an RK3588 device running Linux. The current version supports only the vendor's `rknpu2` kernel driver, version 0.9.6 or newer.
+The prebuilt release and quick-start commands below target RK3588 Linux and the vendor's `rknpu2` kernel driver, version 0.9.6 or newer. The experimental RK3562 port is source-built for its target environment; do not use the RK3588 prebuilt release instructions for it.
 
 Run the following command as root to check the driver version:
 

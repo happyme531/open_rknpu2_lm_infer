@@ -2084,6 +2084,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(rknpu_soc_rk3562))]
     fn paged_attention_checks_the_maximum_reachable_descriptor_geometry() -> Result<()> {
         let mut options = options(std::path::Path::new(""))?;
         options.context = 131_072;
@@ -2099,6 +2100,22 @@ mod tests {
             paged_attention_config(attention_config(&options, 16, 4, 256, scale), 131_072);
         assert_eq!(short_context.max_capacity, 4032);
         validate_paged_attention(&short_context)
+    }
+
+    #[test]
+    #[cfg(rknpu_soc_rk3562)]
+    fn rk3562_rejects_qwen_paged_attention_at_rkllm_context_limit() -> Result<()> {
+        let mut options = options(std::path::Path::new(""))?;
+        options.context = 2048;
+        let scale = (64.0f32).sqrt().recip();
+        let config = attention_config(&options, 14, 2, 64, scale);
+        let pool = paged_attention_config(config, 2048);
+        assert_eq!(pool.max_capacity, 2048);
+
+        // RK3562's single-slot path uses its dedicated CPU attention backend;
+        // the generic NPU paged-KV path does not accept this geometry.
+        assert!(validate_paged_attention(&pool).is_err());
+        Ok(())
     }
 
     fn oracle(matrix: &QuantMatrix, input: &[f32], rows: usize) -> Vec<f32> {
