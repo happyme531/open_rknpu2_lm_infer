@@ -53,6 +53,21 @@ mod ffi {
             weight_scale: *const f32,
             output: *mut f32,
         ) -> i32;
+        /// SwiGLU of a gate_up projection: `output` gets `m` rows of `n / 2`
+        /// floats, each silu(gate) * up, equal to the output of
+        /// `rk_npu_rk3562_quant_f32_packed` followed by the FP32 SwiGLU kernel.
+        pub fn rk_npu_rk3562_quant_f32_packed_swiglu(
+            domain: *mut rk_npu_iommu_domain,
+            m: i32,
+            n: i32,
+            k: i32,
+            weight_bits: i32,
+            input: *const f32,
+            input_scale: *const f32,
+            packed: *const rk_npu_rk3562_quant_b,
+            weight_scale: *const f32,
+            output: *mut f32,
+        ) -> i32;
     }
 
     // RK3562's GQA path is implemented by rknpu-ops' SoC-specific attention
@@ -1808,6 +1823,16 @@ impl Linear {
     }
 
     pub fn run_swiglu(&self, input: &[f32], output: &mut [f32], rows: usize) -> Result<bool> {
+        // The RK3562 packed runner folds SwiGLU into its output pass: the
+        // accumulators of the gate_up projection are read where the core wrote
+        // them, so the 2 * width floats of a row never exist.
+        if self.w8_rk3562.is_some() {
+            if !self.n().is_multiple_of(32) || self.k() > 4096 {
+                return Ok(false);
+            }
+            self.run_npu(input, output, rows, true)?;
+            return Ok(true);
+        }
         if self.w4.is_none() || !self.n().is_multiple_of(64) {
             return Ok(false);
         }
@@ -1867,20 +1892,36 @@ impl Linear {
             (input.as_ptr(), output.as_mut_ptr())
         };
         if let Some(weights) = &self.w8_rk3562 {
+            let scales = self.w8_scales.as_ref().unwrap().as_ptr();
             check(
                 unsafe {
-                    rk_npu_rk3562_quant_f32_packed(
-                        rk3562_domain,
-                        m as i32,
-                        self.n() as i32,
-                        self.k() as i32,
-                        self.key.0 as i32,
-                        a,
-                        ptr::null(),
-                        weights.raw,
-                        self.w8_scales.as_ref().unwrap().as_ptr(),
-                        c,
-                    )
+                    if swiglu {
+                        rk_npu_rk3562_quant_f32_packed_swiglu(
+                            rk3562_domain,
+                            m as i32,
+                            self.n() as i32,
+                            self.k() as i32,
+                            self.key.0 as i32,
+                            a,
+                            ptr::null(),
+                            weights.raw,
+                            scales,
+                            c,
+                        )
+                    } else {
+                        rk_npu_rk3562_quant_f32_packed(
+                            rk3562_domain,
+                            m as i32,
+                            self.n() as i32,
+                            self.k() as i32,
+                            self.key.0 as i32,
+                            a,
+                            ptr::null(),
+                            weights.raw,
+                            scales,
+                            c,
+                        )
+                    }
                 },
                 "RK3562 packed W4/W8A8 run",
             )?;
@@ -2527,15 +2568,14 @@ mod tests {
         Ok(())
     }
 
-    /// The RK3562 attention computes its short steps on the CPU from a host
-    /// copy of K/V and feeds the native cache only when a step goes back to
-    /// the NPU.  Every row is checked against a reference for the path that
-    /// took it, across prefill chunks, decode steps, the switch in both
-    /// directions, truncation and a reset.
+    /// The RK3562 attention computes its steps on the CPU from a host copy
+    /// of K/V, and the reference of a row follows the backend that
+    /// `cpu_attention` picks for its step.  Every row is checked across
+    /// prefill chunks, decode steps, truncation and a reset.
     #[test]
     #[cfg(rknpu_soc_rk3562)]
     #[ignore = "requires RK3562 NPU access"]
-    fn rk3562_attention_steps_match_reference_across_the_cpu_window() -> Result<()> {
+    fn rk3562_attention_steps_match_reference() -> Result<()> {
         use crate::npu::attention::cpu_attention;
         use std::cell::Cell;
         let _lock = crate::validation::BoardLock::acquire()?;
@@ -2632,17 +2672,14 @@ mod tests {
                 Ok(())
             };
             steps(&attention, &[(33, 0), (32, 33), (64, 65)])?;
-            // Decode through the switch to the native cache at 512 keys.
+            // A decode row is cut into key ranges over the threads.
             steps(
                 &attention,
                 &(129..531).map(|position| (1, position)).collect::<Vec<_>>(),
             )?;
-            // Prefill chunks stay on the CPU until a chunk costs more than the
-            // native step; the first native chunk tops the cache up from the
-            // host copy.
+            // Every chunk of the step runs on the CPU tiles.
             steps(&attention, &[(64, 531)])?;
-            // A cut between what the host copy and the native cache hold
-            // leaves the native cache alone.
+            // A cut to a position inside the last step.
             attention.truncate(560)?;
             steps(
                 &attention,
@@ -2651,8 +2688,9 @@ mod tests {
                     .map(|position| (64, position))
                     .collect::<Vec<_>>(),
             )?;
-            assert_eq!((rows_checked.get(), native_rows.get()), (1171, 147));
-            // Back inside the window, and to a prefix neither copy reaches.
+            assert_eq!((rows_checked.get(), native_rows.get()), (1171, 0));
+            // Cuts to a short prefix and to the first rows, a reset, and a
+            // cut right after a prefill.
             attention.truncate(300)?;
             steps(&attention, &[(1, 300), (64, 301)])?;
             attention.truncate(17)?;
@@ -2661,7 +2699,7 @@ mod tests {
             steps(&attention, &[(33, 0)])?;
             attention.truncate(5)?;
             steps(&attention, &[(1, 5)])?;
-            assert_eq!((rows_checked.get(), native_rows.get()), (1271, 147));
+            assert_eq!((rows_checked.get(), native_rows.get()), (1271, 0));
         }
         Ok(())
     }

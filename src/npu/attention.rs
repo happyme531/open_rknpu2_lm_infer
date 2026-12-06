@@ -24,23 +24,49 @@ pub(super) struct CpuKvCache {
     native_len: usize,
 }
 
-/// The native RK3562 attention spends two blocking submits per query head on
-/// a step.  The CPU takes the step while it stays cheaper than that.
+/// Whether a step of `rows` rows at `position` runs on the CPU.  The native
+/// RK3562 attention spends two blocking submits per query head and tile on
+/// a step, about a microsecond per query row and key row per layer; the CPU
+/// tiles take the same rows in a fraction of that at every step measured
+/// on the board, so every step runs on the CPU.
 pub(super) fn cpu_attention(rows: usize, position: usize) -> bool {
-    // Each step touches `rows * (position + rows)` (query, key) rows.  A
-    // prefill chunk costs the CPU threads about half a microsecond per such
-    // row per layer, against some 45 us per query row per layer on the NPU;
-    // a decode row is single-threaded and stays below 512 keys.
-    if rows == 1 {
-        position < 1 << 9
-    } else {
-        rows * (position + rows) <= 1 << 16
-    }
+    let _ = (rows, position);
+    true
 }
 
-/// Key rows per block of the CPU attention.  A block of K and of V rows
-/// stays in the L1 cache while every query head reads it.
-const KEY_BLOCK: usize = 16;
+/// Rows of one piece of a CPU attention step.  The softmax state of the
+/// piece stays in the L1 cache while it walks the keys.
+const ROW_BLOCK: usize = 4;
+/// Keys at least in one key range of a CPU attention step.
+const RANGE_KEYS: usize = 64;
+/// Maximum of a softmax state that has seen no key.  It is finite, so a lane
+/// of a tile without a key in its piece rescales by zero instead of by a
+/// difference of two infinities.
+const EMPTY_MAX: f32 = -1.0e30;
+
+/// One piece of a CPU attention step: the rows of one block over one range
+/// of the keys of one KV head, as unnormalised softmax state.  Every lane
+/// of a tile, one row and query head of the KV head, holds one state.
+struct Piece {
+    max: Vec<f32>,
+    sum: Vec<f32>,
+    acc: Vec<f32>,
+}
+
+/// Requests a cache line for a load without waiting for it.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn prefetch(address: *const f32) {
+    // SAFETY: a prefetch of a readable address changes no register and no
+    // memory.
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{address}]",
+            address = in(reg) address,
+            options(nostack, preserves_flags)
+        );
+    }
+}
 
 /// Sealing could not allocate host metadata; the live cache is still usable.
 #[derive(Debug)]
@@ -268,8 +294,13 @@ impl FullAttention {
         Ok(())
     }
 }
-/// Dot products, softmax and weighted sums of the CPU attention steps over
-/// the host KV cache.
+/// Kernels of the CPU attention over the host KV cache.  A step is computed
+/// in tiles of four queries by four keys: four heads of one row read the
+/// same four key rows, so every load feeds several FMAs on a core whose
+/// loads cost more than its FMAs.
+///
+/// The accumulations are `vfmaq_*`.  `vmlaq_*` is a multiply followed by a
+/// separate add, two vector slots where this core has one per cycle.
 #[cfg(target_arch = "aarch64")]
 mod decode_neon {
     use core::arch::aarch64::*;
@@ -304,206 +335,328 @@ mod decode_neon {
         vmulq_f32(p, vreinterpretq_f32_s32(bits))
     }
 
-    /// Writes `weights[t] = exp(scores[t] - max) / sum`, the stable softmax of
-    /// one row, and returns the sum it divided by.
+    /// Writes `out[a][b] = scale * dot(q[a], k[b])` over `d` floats.
     ///
     /// # Safety
-    /// `scores` and `weights` must have the same length.
+    /// Every query and key pointer must cover `d` floats, `d` a multiple
+    /// of four.
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn softmax(scores: &[f32], weights: &mut [f32]) -> f32 {
-        unsafe {
-            let length = scores.len();
-            let (src, dst) = (scores.as_ptr(), weights.as_mut_ptr());
-            let mut high = vdupq_n_f32(f32::NEG_INFINITY);
-            let mut t = 0;
-            while t + 4 <= length {
-                high = vmaxq_f32(high, vld1q_f32(src.add(t)));
-                t += 4;
-            }
-            let mut max = vmaxvq_f32(high);
-            for &score in &scores[t..] {
-                max = max.max(score);
-            }
-            let shifted = vdupq_n_f32(max);
-            let mut total = vdupq_n_f32(0.0);
-            t = 0;
-            while t + 4 <= length {
-                let value = exp4(vsubq_f32(vld1q_f32(src.add(t)), shifted));
-                vst1q_f32(dst.add(t), value);
-                total = vaddq_f32(total, value);
-                t += 4;
-            }
-            let mut sum = vaddvq_f32(total);
-            for i in t..length {
-                let value = (scores[i] - max).exp();
-                weights[i] = value;
-                sum += value;
-            }
-            let inverse = 1.0 / sum;
-            let inverse4 = vdupq_n_f32(inverse);
-            t = 0;
-            while t + 4 <= length {
-                vst1q_f32(dst.add(t), vmulq_f32(vld1q_f32(dst.add(t)), inverse4));
-                t += 4;
-            }
-            for weight in &mut weights[t..] {
-                *weight *= inverse;
-            }
-            sum
-        }
-    }
-
-    /// Writes `scores[t] = scale * dot(q, keys[t * stride..][..d])` with `d` a
-    /// multiple of 16.
-    ///
-    /// # Safety
-    /// `q` must cover `d` floats and `keys` at least
-    /// `(scores.len() - 1) * stride + d`.
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn scores(
-        q: &[f32],
-        keys: &[f32],
-        stride: usize,
+    pub(super) unsafe fn tile_scores(
+        q: [*const f32; 4],
+        k: [*const f32; 4],
+        d: usize,
         scale: f32,
-        scores: &mut [f32],
+        out: &mut [[f32; 4]; 4],
     ) {
         unsafe {
-            let d = q.len();
-            let (q, keys) = (q.as_ptr(), keys.as_ptr());
-            for (t, score) in scores.iter_mut().enumerate() {
-                let key = keys.add(t * stride);
-                let mut sum = vdupq_n_f32(0.0);
-                let mut i = 0;
-                // Blocks of 64 keep the query in registers across four lanes.
-                while i + 64 <= d {
-                    let qv: [float32x4_t; 16] =
-                        core::array::from_fn(|r| vld1q_f32(q.add(i + r * 4)));
-                    let mut a0 = vmulq_f32(qv[0], vld1q_f32(key.add(i)));
-                    let mut a1 = vmulq_f32(qv[1], vld1q_f32(key.add(i + 4)));
-                    let mut a2 = vmulq_f32(qv[2], vld1q_f32(key.add(i + 8)));
-                    let mut a3 = vmulq_f32(qv[3], vld1q_f32(key.add(i + 12)));
-                    for r in (4..16).step_by(4) {
-                        a0 = vmlaq_f32(a0, qv[r], vld1q_f32(key.add(i + r * 4)));
-                        a1 = vmlaq_f32(a1, qv[r + 1], vld1q_f32(key.add(i + (r + 1) * 4)));
-                        a2 = vmlaq_f32(a2, qv[r + 2], vld1q_f32(key.add(i + (r + 2) * 4)));
-                        a3 = vmlaq_f32(a3, qv[r + 3], vld1q_f32(key.add(i + (r + 3) * 4)));
-                    }
-                    sum = vaddq_f32(sum, vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
-                    i += 64;
+            // The sixteen accumulators are spelled out so that they stay in
+            // registers; a core spends more time on a load than on an FMA.
+            let zero = vdupq_n_f32(0.0);
+            let (mut a0, mut b0, mut c0, mut e0) = (zero, zero, zero, zero);
+            let (mut a1, mut b1, mut c1, mut e1) = (zero, zero, zero, zero);
+            let (mut a2, mut b2, mut c2, mut e2) = (zero, zero, zero, zero);
+            let (mut a3, mut b3, mut c3, mut e3) = (zero, zero, zero, zero);
+            let mut i = 0;
+            while i < d {
+                let k0 = vld1q_f32(k[0].add(i));
+                let k1 = vld1q_f32(k[1].add(i));
+                let k2 = vld1q_f32(k[2].add(i));
+                let k3 = vld1q_f32(k[3].add(i));
+                let x = vld1q_f32(q[0].add(i));
+                a0 = vfmaq_f32(a0, x, k0);
+                b0 = vfmaq_f32(b0, x, k1);
+                c0 = vfmaq_f32(c0, x, k2);
+                e0 = vfmaq_f32(e0, x, k3);
+                let x = vld1q_f32(q[1].add(i));
+                a1 = vfmaq_f32(a1, x, k0);
+                b1 = vfmaq_f32(b1, x, k1);
+                c1 = vfmaq_f32(c1, x, k2);
+                e1 = vfmaq_f32(e1, x, k3);
+                let x = vld1q_f32(q[2].add(i));
+                a2 = vfmaq_f32(a2, x, k0);
+                b2 = vfmaq_f32(b2, x, k1);
+                c2 = vfmaq_f32(c2, x, k2);
+                e2 = vfmaq_f32(e2, x, k3);
+                let x = vld1q_f32(q[3].add(i));
+                a3 = vfmaq_f32(a3, x, k0);
+                b3 = vfmaq_f32(b3, x, k1);
+                c3 = vfmaq_f32(c3, x, k2);
+                e3 = vfmaq_f32(e3, x, k3);
+                i += 4;
+            }
+            out[0] = [
+                vaddvq_f32(a0),
+                vaddvq_f32(b0),
+                vaddvq_f32(c0),
+                vaddvq_f32(e0),
+            ];
+            out[1] = [
+                vaddvq_f32(a1),
+                vaddvq_f32(b1),
+                vaddvq_f32(c1),
+                vaddvq_f32(e1),
+            ];
+            out[2] = [
+                vaddvq_f32(a2),
+                vaddvq_f32(b2),
+                vaddvq_f32(c2),
+                vaddvq_f32(e2),
+            ];
+            out[3] = [
+                vaddvq_f32(a3),
+                vaddvq_f32(b3),
+                vaddvq_f32(c3),
+                vaddvq_f32(e3),
+            ];
+            for row in out {
+                for score in row {
+                    *score *= scale;
                 }
-                while i + 16 <= d {
-                    let mut a0 = vmulq_f32(vld1q_f32(q.add(i)), vld1q_f32(key.add(i)));
-                    for r in 1..4 {
-                        a0 = vmlaq_f32(
-                            a0,
-                            vld1q_f32(q.add(i + r * 4)),
-                            vld1q_f32(key.add(i + r * 4)),
-                        );
-                    }
-                    sum = vaddq_f32(sum, a0);
-                    i += 16;
-                }
-                let mut total = vaddvq_f32(sum);
-                while i < d {
-                    total += *q.add(i) * *key.add(i);
-                    i += 1;
-                }
-                *score = total * scale;
             }
         }
     }
 
-    /// Adds `sum_t weights[t] * values[t * stride..][..d]` to `out[..d]`, with
-    /// `d` a multiple of 16.
+    /// The softmax step of four tiles, sixteen keys, and their share of the
+    /// weighted V sum.  `scores[t][a][b]` is the scaled score of query `a`
+    /// against key `b` of tile `t`, and negative infinity for a key the row
+    /// does not see.  `max[a]`, `sum[a]` and the `d` floats at `acc[a * d..]`
+    /// are the softmax state of query `a`.  A query that sees none of the
+    /// sixteen keys keeps its state.
     ///
     /// # Safety
-    /// `values` must cover at least `(weights.len() - 1) * stride + out.len()`
-    /// floats.
+    /// `acc` covers `4 * d` floats and every value pointer `d`.
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn weighted_sum(
-        out: &mut [f32],
-        values: &[f32],
-        stride: usize,
-        weights: &[f32],
+    #[allow(
+        clippy::needless_range_loop,
+        reason = "The index picks the lane of several vectors at once."
+    )]
+    pub(super) unsafe fn block_step(
+        scores: &[[[f32; 4]; 4]; 4],
+        max: &mut [f32; 4],
+        sum: &mut [f32; 4],
+        d: usize,
+        v: &[[*const f32; 4]; 4],
+        acc: *mut f32,
     ) {
         unsafe {
-            let d = out.len();
-            let values = values.as_ptr();
-            let mut i = 0;
-            while i + 64 <= d {
-                let mut acc: [float32x4_t; 16] =
-                    core::array::from_fn(|r| vld1q_f32(out.as_ptr().add(i + r * 4)));
-                for (t, &weight) in weights.iter().enumerate() {
-                    let weight = vdupq_n_f32(weight);
-                    let value = values.add(t * stride + i);
-                    for (r, acc) in acc.iter_mut().enumerate() {
-                        *acc = vmlaq_f32(*acc, weight, vld1q_f32(value.add(r * 4)));
-                    }
-                }
-                for (r, acc) in acc.iter().enumerate() {
-                    vst1q_f32(out.as_mut_ptr().add(i + r * 4), *acc);
-                }
-                i += 64;
+            let seen = vdupq_n_f32(-1.0e30);
+            let zero = vdupq_n_f32(0.0);
+            let mut next = [0f32; 4];
+            for a in 0..4 {
+                let mut top = vmaxq_f32(
+                    vld1q_f32(scores[0][a].as_ptr()),
+                    vld1q_f32(scores[1][a].as_ptr()),
+                );
+                top = vmaxq_f32(top, vld1q_f32(scores[2][a].as_ptr()));
+                top = vmaxq_f32(top, vld1q_f32(scores[3][a].as_ptr()));
+                // A lane that has seen no key keeps a finite maximum: the
+                // rescaling factor of a lane at -inf would be inf - inf.
+                next[a] = vmaxvq_f32(top).max(max[a]).max(super::EMPTY_MAX);
             }
-            while i + 16 <= d {
-                let mut acc: [float32x4_t; 4] =
-                    core::array::from_fn(|r| vld1q_f32(out.as_ptr().add(i + r * 4)));
-                for (t, &weight) in weights.iter().enumerate() {
-                    let weight = vdupq_n_f32(weight);
-                    let value = values.add(t * stride + i);
-                    for (r, acc) in acc.iter_mut().enumerate() {
-                        *acc = vmlaq_f32(*acc, weight, vld1q_f32(value.add(r * 4)));
-                    }
+            // The four rescaling factors of one vector exponential.
+            let factor: [f32; 4] = core::mem::transmute(exp4(vsubq_f32(
+                vld1q_f32(max.as_ptr()),
+                vld1q_f32(next.as_ptr()),
+            )));
+            // weights[query][tile]
+            let mut weights = [[zero; 4]; 4];
+            for a in 0..4 {
+                let mut total = zero;
+                for (t, weights) in weights[a].iter_mut().enumerate() {
+                    let score = vld1q_f32(scores[t][a].as_ptr());
+                    // A masked score is -inf, whose exponential underflows
+                    // rather than vanishing: drop it.
+                    *weights = vbslq_f32(
+                        vcgtq_f32(score, seen),
+                        exp4(vsubq_f32(score, vdupq_n_f32(next[a]))),
+                        zero,
+                    );
+                    total = vaddq_f32(total, *weights);
                 }
-                for (r, acc) in acc.iter().enumerate() {
-                    vst1q_f32(out.as_mut_ptr().add(i + r * 4), *acc);
-                }
-                i += 16;
+                sum[a] = sum[a] * factor[a] + vaddvq_f32(total);
+                max[a] = next[a];
             }
-            for (x, i) in out[i..].iter_mut().zip(i..) {
-                let mut total = *x;
-                for (t, &weight) in weights.iter().enumerate() {
-                    total += weight * *values.add(t * stride + i);
-                }
-                *x = total;
+            // The four accumulator lines of a dimension vector stay in
+            // registers over all sixteen keys: a step of this core costs
+            // its memory operations rather than its FMAs.
+            let [
+                [w00, w01, w02, w03],
+                [w10, w11, w12, w13],
+                [w20, w21, w22, w23],
+                [w30, w31, w32, w33],
+            ] = weights;
+            let (f0, f1, f2, f3) = (
+                vdupq_n_f32(factor[0]),
+                vdupq_n_f32(factor[1]),
+                vdupq_n_f32(factor[2]),
+                vdupq_n_f32(factor[3]),
+            );
+            let (r1, r2, r3) = (acc.add(d), acc.add(2 * d), acc.add(3 * d));
+            for i in (0..d).step_by(4) {
+                // A line is rescaled as it is read in.
+                let o0 = vmulq_f32(vld1q_f32(acc.add(i)), f0);
+                let o1 = vmulq_f32(vld1q_f32(r1.add(i)), f1);
+                let o2 = vmulq_f32(vld1q_f32(r2.add(i)), f2);
+                let o3 = vmulq_f32(vld1q_f32(r3.add(i)), f3);
+                let v0 = vld1q_f32(v[0][0].add(i));
+                let v1 = vld1q_f32(v[0][1].add(i));
+                let v2 = vld1q_f32(v[0][2].add(i));
+                let v3 = vld1q_f32(v[0][3].add(i));
+                let o0 = vfmaq_laneq_f32(o0, v0, w00, 0);
+                let o0 = vfmaq_laneq_f32(o0, v1, w00, 1);
+                let o0 = vfmaq_laneq_f32(o0, v2, w00, 2);
+                let o0 = vfmaq_laneq_f32(o0, v3, w00, 3);
+                let o1 = vfmaq_laneq_f32(o1, v0, w10, 0);
+                let o1 = vfmaq_laneq_f32(o1, v1, w10, 1);
+                let o1 = vfmaq_laneq_f32(o1, v2, w10, 2);
+                let o1 = vfmaq_laneq_f32(o1, v3, w10, 3);
+                let o2 = vfmaq_laneq_f32(o2, v0, w20, 0);
+                let o2 = vfmaq_laneq_f32(o2, v1, w20, 1);
+                let o2 = vfmaq_laneq_f32(o2, v2, w20, 2);
+                let o2 = vfmaq_laneq_f32(o2, v3, w20, 3);
+                let o3 = vfmaq_laneq_f32(o3, v0, w30, 0);
+                let o3 = vfmaq_laneq_f32(o3, v1, w30, 1);
+                let o3 = vfmaq_laneq_f32(o3, v2, w30, 2);
+                let o3 = vfmaq_laneq_f32(o3, v3, w30, 3);
+                let v0 = vld1q_f32(v[1][0].add(i));
+                let v1 = vld1q_f32(v[1][1].add(i));
+                let v2 = vld1q_f32(v[1][2].add(i));
+                let v3 = vld1q_f32(v[1][3].add(i));
+                let o0 = vfmaq_laneq_f32(o0, v0, w01, 0);
+                let o0 = vfmaq_laneq_f32(o0, v1, w01, 1);
+                let o0 = vfmaq_laneq_f32(o0, v2, w01, 2);
+                let o0 = vfmaq_laneq_f32(o0, v3, w01, 3);
+                let o1 = vfmaq_laneq_f32(o1, v0, w11, 0);
+                let o1 = vfmaq_laneq_f32(o1, v1, w11, 1);
+                let o1 = vfmaq_laneq_f32(o1, v2, w11, 2);
+                let o1 = vfmaq_laneq_f32(o1, v3, w11, 3);
+                let o2 = vfmaq_laneq_f32(o2, v0, w21, 0);
+                let o2 = vfmaq_laneq_f32(o2, v1, w21, 1);
+                let o2 = vfmaq_laneq_f32(o2, v2, w21, 2);
+                let o2 = vfmaq_laneq_f32(o2, v3, w21, 3);
+                let o3 = vfmaq_laneq_f32(o3, v0, w31, 0);
+                let o3 = vfmaq_laneq_f32(o3, v1, w31, 1);
+                let o3 = vfmaq_laneq_f32(o3, v2, w31, 2);
+                let o3 = vfmaq_laneq_f32(o3, v3, w31, 3);
+                let v0 = vld1q_f32(v[2][0].add(i));
+                let v1 = vld1q_f32(v[2][1].add(i));
+                let v2 = vld1q_f32(v[2][2].add(i));
+                let v3 = vld1q_f32(v[2][3].add(i));
+                let o0 = vfmaq_laneq_f32(o0, v0, w02, 0);
+                let o0 = vfmaq_laneq_f32(o0, v1, w02, 1);
+                let o0 = vfmaq_laneq_f32(o0, v2, w02, 2);
+                let o0 = vfmaq_laneq_f32(o0, v3, w02, 3);
+                let o1 = vfmaq_laneq_f32(o1, v0, w12, 0);
+                let o1 = vfmaq_laneq_f32(o1, v1, w12, 1);
+                let o1 = vfmaq_laneq_f32(o1, v2, w12, 2);
+                let o1 = vfmaq_laneq_f32(o1, v3, w12, 3);
+                let o2 = vfmaq_laneq_f32(o2, v0, w22, 0);
+                let o2 = vfmaq_laneq_f32(o2, v1, w22, 1);
+                let o2 = vfmaq_laneq_f32(o2, v2, w22, 2);
+                let o2 = vfmaq_laneq_f32(o2, v3, w22, 3);
+                let o3 = vfmaq_laneq_f32(o3, v0, w32, 0);
+                let o3 = vfmaq_laneq_f32(o3, v1, w32, 1);
+                let o3 = vfmaq_laneq_f32(o3, v2, w32, 2);
+                let o3 = vfmaq_laneq_f32(o3, v3, w32, 3);
+                let v0 = vld1q_f32(v[3][0].add(i));
+                let v1 = vld1q_f32(v[3][1].add(i));
+                let v2 = vld1q_f32(v[3][2].add(i));
+                let v3 = vld1q_f32(v[3][3].add(i));
+                let o0 = vfmaq_laneq_f32(o0, v0, w03, 0);
+                let o0 = vfmaq_laneq_f32(o0, v1, w03, 1);
+                let o0 = vfmaq_laneq_f32(o0, v2, w03, 2);
+                let o0 = vfmaq_laneq_f32(o0, v3, w03, 3);
+                let o1 = vfmaq_laneq_f32(o1, v0, w13, 0);
+                let o1 = vfmaq_laneq_f32(o1, v1, w13, 1);
+                let o1 = vfmaq_laneq_f32(o1, v2, w13, 2);
+                let o1 = vfmaq_laneq_f32(o1, v3, w13, 3);
+                let o2 = vfmaq_laneq_f32(o2, v0, w23, 0);
+                let o2 = vfmaq_laneq_f32(o2, v1, w23, 1);
+                let o2 = vfmaq_laneq_f32(o2, v2, w23, 2);
+                let o2 = vfmaq_laneq_f32(o2, v3, w23, 3);
+                let o3 = vfmaq_laneq_f32(o3, v0, w33, 0);
+                let o3 = vfmaq_laneq_f32(o3, v1, w33, 1);
+                let o3 = vfmaq_laneq_f32(o3, v2, w33, 2);
+                let o3 = vfmaq_laneq_f32(o3, v3, w33, 3);
+                vst1q_f32(acc.add(i), o0);
+                vst1q_f32(r1.add(i), o1);
+                vst1q_f32(r2.add(i), o2);
+                vst1q_f32(r3.add(i), o3);
             }
         }
     }
 }
 
-fn scalar_scores(
-    query: &[f32],
-    keys: &[f32],
-    base: usize,
-    width: usize,
-    scores: &mut [f32],
-    scale: f32,
-) {
-    for (idx, score) in scores.iter_mut().enumerate() {
-        let key = &keys[idx * width + base..idx * width + base + query.len()];
-        *score = query.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * scale;
+/// The same two kernels without vectors.
+#[cfg(not(target_arch = "aarch64"))]
+mod decode_neon {
+    pub(super) unsafe fn tile_scores(
+        q: [*const f32; 4],
+        k: [*const f32; 4],
+        d: usize,
+        scale: f32,
+        out: &mut [[f32; 4]; 4],
+    ) {
+        unsafe {
+            for a in 0..4 {
+                for b in 0..4 {
+                    let mut dot = 0f32;
+                    for i in 0..d {
+                        dot += *q[a].add(i) * *k[b].add(i);
+                    }
+                    out[a][b] = dot * scale;
+                }
+            }
+        }
     }
-}
 
-fn scalar_weighted_sum(
-    out: &mut [f32],
-    values: &[f32],
-    base: usize,
-    width: usize,
-    weights: &[f32],
-) {
-    for (idx, &weight) in weights.iter().enumerate() {
-        let value = &values[idx * width + base..idx * width + base + out.len()];
-        for (out, value) in out.iter_mut().zip(value) {
-            *out += weight * value;
+    pub(super) unsafe fn block_step(
+        scores: &[[[f32; 4]; 4]; 4],
+        max: &mut [f32; 4],
+        sum: &mut [f32; 4],
+        d: usize,
+        v: &[[*const f32; 4]; 4],
+        acc: *mut f32,
+    ) {
+        unsafe {
+            for a in 0..4 {
+                let next = scores
+                    .iter()
+                    .map(|tile| tile[a].iter().copied().fold(f32::NEG_INFINITY, f32::max))
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    .max(max[a])
+                    .max(super::EMPTY_MAX);
+                let factor = (max[a] - next).exp();
+                let weights = scores.map(|tile| {
+                    tile[a].map(|score| {
+                        if score.is_finite() {
+                            (score - next).exp()
+                        } else {
+                            0.0
+                        }
+                    })
+                });
+                sum[a] = sum[a] * factor + weights.iter().flatten().sum::<f32>();
+                max[a] = next;
+                let row = acc.add(a * d);
+                for i in 0..d {
+                    *row.add(i) *= factor;
+                    for (tile, weights) in weights.iter().enumerate() {
+                        for b in 0..4 {
+                            *row.add(i) += weights[b] * *v[tile][b].add(i);
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 impl Attention {
-    /// Rows of one step over the host copy of the KV cache, each row attending
-    /// to the keys up to itself.  On RK3562 the native path spends two
-    /// blocking NPU submits per query head on such a step.
+    /// Rows of one step over the host copy of the KV cache, each row
+    /// attending to the keys up to itself.  The step is cut into pieces per
+    /// KV head, block of rows and key range, spread over the CPU threads;
+    /// the softmax state of the pieces of one row is merged at the end.
     fn cpu_causal(
         &self,
         cache: &CpuKvCache,
@@ -512,108 +665,195 @@ impl Attention {
         rows: usize,
         position: usize,
     ) {
-        // The rows of a step only read the cache, so a prefill chunk spreads
-        // them over the CPU threads; a decode row is too small to be worth a
-        // wake-up.
-        let row = self.query_heads * self.dimension;
-        if rows > 1 {
-            use rayon::prelude::*;
-            output
-                .par_chunks_mut(row)
-                .zip(q.par_chunks(row))
-                .enumerate()
-                .for_each(|(r, (out, query))| self.cpu_row(cache, query, out, position + r + 1));
-        } else {
-            self.cpu_row(cache, &q[..row], &mut output[..row], position + 1);
+        use rayon::prelude::*;
+        let (qh, kh, d) = (self.query_heads, self.kv_heads, self.dimension);
+        let group = qh / kh;
+        let row = qh * d;
+        let blocks = rows.div_ceil(ROW_BLOCK);
+        let length = position + rows;
+        // One piece per thread where the rows allow it, and never less than
+        // RANGE_KEYS keys in a piece.
+        let ranges = rayon::current_num_threads()
+            .div_ceil(kh * blocks)
+            .clamp(1, (length / RANGE_KEYS).max(1));
+        let pieces: Vec<Piece> = (0..kh * blocks * ranges)
+            .into_par_iter()
+            .map(|index| {
+                let (chunk, rest) = (index % ranges, index / ranges);
+                let (block, head) = (rest % blocks, rest / blocks);
+                let first = block * ROW_BLOCK;
+                let count = ROW_BLOCK.min(rows - first);
+                self.cpu_piece(
+                    cache,
+                    &q[first * row..],
+                    head,
+                    count,
+                    position + first,
+                    chunk * length / ranges..((chunk + 1) * length / ranges).min(length),
+                )
+            })
+            .collect();
+        let mut out = vec![0f32; d];
+        for block in 0..blocks {
+            let first = block * ROW_BLOCK;
+            let count = ROW_BLOCK.min(rows - first);
+            for r in 0..count {
+                for head in 0..kh {
+                    let parts = &pieces[(head * blocks + block) * ranges..][..ranges];
+                    for h in 0..group {
+                        // Row `r` and query head `h` of the KV head are lane
+                        // `r * group + h` of the piece.
+                        let state = r * group + h;
+                        let top = parts
+                            .iter()
+                            .map(|part| part.max[state])
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        out[..d].fill(0.0);
+                        let mut total = 0f32;
+                        for part in parts {
+                            let gain = (part.max[state] - top).exp();
+                            total += part.sum[state] * gain;
+                            for (value, added) in
+                                out[..d].iter_mut().zip(&part.acc[state * d..state * d + d])
+                            {
+                                *value += gain * added;
+                            }
+                        }
+                        let target = &mut output[(first + r) * row + (head * group + h) * d..][..d];
+                        if total > 0.0 {
+                            target.copy_from_slice(&out[..d]);
+                            for value in target {
+                                *value /= total;
+                            }
+                        } else {
+                            target.fill(0.0);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// One query row of `length` keys.  The keys are walked in blocks that
-    /// every head reads while they are still in the L1 cache.
-    fn cpu_row(&self, cache: &CpuKvCache, q: &[f32], output: &mut [f32], length: usize) {
+    /// The rows `0..count` of one block, starting at `position`, over a
+    /// range of the keys of KV head `head`.
+    fn cpu_piece(
+        &self,
+        cache: &CpuKvCache,
+        q: &[f32],
+        head: usize,
+        count: usize,
+        position: usize,
+        range: std::ops::Range<usize>,
+    ) -> Piece {
+        let std::ops::Range {
+            start: from,
+            end: to,
+        } = range;
         let (qh, kh, d) = (self.query_heads, self.kv_heads, self.dimension);
-        let width = kh * d;
         let group = qh / kh;
-        let mut scores = vec![0f32; qh * length];
-        let mut weights = vec![0f32; qh * length];
-        let mut sums = vec![0f32; qh * d];
-        let mut first = 0;
-        while first < length {
-            let count = KEY_BLOCK.min(length - first);
-            for head in 0..qh {
-                let base = head / group * d + first * width;
-                let block = &mut scores[head * length..][first..first + count];
+        let row = qh * d;
+        let width = kh * d;
+        // The kernels read the dimension four floats at a time.
+        debug_assert!(d.is_multiple_of(4));
+        // A lane of a tile is one row and query head of this KV head, numbered
+        // row by row, so a KV head whose query heads are not a multiple of four
+        // has no lane that repeats a head.
+        let pairs = count * group;
+        let tiles = pairs.div_ceil(4);
+        let mut piece = Piece {
+            max: vec![f32::NEG_INFINITY; tiles * 4],
+            sum: vec![0f32; tiles * 4],
+            acc: vec![0f32; tiles * 4 * d],
+        };
+        // SAFETY: every tile below stays inside `q` and the cache: the rows
+        // and heads of a piece are real, and a key past the end of the range
+        // repeats its last row, which the lane then does not see.
+        unsafe {
+            let (key, value) = (cache.key.as_ptr(), cache.value.as_ptr());
+            let Piece { max, sum, acc } = &mut piece;
+            let mut limits: Vec<[usize; 4]> = Vec::with_capacity(tiles);
+            let mut queries: Vec<[*const f32; 4]> = Vec::with_capacity(tiles);
+            let (mut r, mut h) = (0usize, 0usize);
+            for tile in 0..tiles {
+                let mut limit = [0usize; 4];
+                let mut query = [std::ptr::null(); 4];
+                for a in 0..4 {
+                    // The lanes of the last tile repeat its last real pair.
+                    if tile * 4 + a >= pairs {
+                        limit[a] = limit[a - 1];
+                        query[a] = query[a - 1];
+                        continue;
+                    }
+                    limit[a] = (position + r + 1).min(to);
+                    query[a] = q.as_ptr().add(r * row + (head * group + h) * d);
+                    h += 1;
+                    if h == group {
+                        h = 0;
+                        r += 1;
+                    }
+                }
+                limits.push(limit);
+                queries.push(query);
+            }
+            // The keys lead: one block of sixteen is read by every tile of the
+            // piece while it is still in the L1 cache.
+            for first in (from..to).step_by(16) {
+                // The next block of keys and values is requested while this
+                // one is read: a tile that meets a line still in memory
+                // waits for it.
                 #[cfg(target_arch = "aarch64")]
-                // SAFETY: the cache holds `length` rows of `width` floats
-                // and the query `d`, with `d` a multiple of 32.
-                if d.is_multiple_of(16) {
-                    unsafe {
-                        decode_neon::scores(
-                            &q[head * d..][..d],
-                            &cache.key[base..],
-                            width,
+                for index in first + 16..(first + 32).min(to) {
+                    for line in 0..d / 16 {
+                        prefetch(key.add(index * width + head * d + line * 16));
+                        prefetch(value.add(index * width + head * d + line * 16));
+                    }
+                }
+                let mut keys = [[std::ptr::null(); 4]; 4];
+                let mut values = [[std::ptr::null(); 4]; 4];
+                for t in 0..4 {
+                    let index = |b: usize| (first + t * 4 + b).min(to - 1) * width + head * d;
+                    keys[t] = core::array::from_fn(|b| key.add(index(b)));
+                    values[t] = core::array::from_fn(|b| value.add(index(b)));
+                }
+                for tile in 0..tiles {
+                    let limit = &limits[tile];
+                    if first >= *limit.iter().max().unwrap() {
+                        continue;
+                    }
+                    let mut scores = [[[0f32; 4]; 4]; 4];
+                    for (t, scores) in scores.iter_mut().enumerate() {
+                        decode_neon::tile_scores(
+                            queries[tile],
+                            keys[t],
+                            d,
                             self.softmax_scale,
-                            block,
+                            scores,
                         );
+                        // A lane does not see the keys at or past the end of
+                        // its own row.
+                        let first_key = first + t * 4;
+                        for (a, scores) in scores.iter_mut().enumerate() {
+                            let visible = limit[a].saturating_sub(first_key);
+                            if visible < 4 {
+                                for score in scores.iter_mut().skip(visible) {
+                                    *score = f32::NEG_INFINITY;
+                                }
+                            }
+                        }
                     }
-                    continue;
-                }
-                scalar_scores(
-                    &q[head * d..][..d],
-                    &cache.key,
-                    base,
-                    width,
-                    block,
-                    self.softmax_scale,
-                );
-            }
-            first += count;
-        }
-        for head in 0..qh {
-            let scores = &scores[head * length..][..length];
-            let weights = &mut weights[head * length..][..length];
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: `scores` and `weights` hold `length` floats each.
-            unsafe {
-                decode_neon::softmax(scores, weights);
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let max_score = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut denom = 0.0;
-                for (weight, score) in weights.iter_mut().zip(scores.iter()) {
-                    *weight = (*score - max_score).exp();
-                    denom += *weight;
-                }
-                for weight in weights.iter_mut() {
-                    *weight /= denom;
+                    let state = tile * 4;
+                    decode_neon::block_step(
+                        &scores,
+                        (&mut max[state..state + 4]).try_into().unwrap(),
+                        (&mut sum[state..state + 4]).try_into().unwrap(),
+                        d,
+                        &values,
+                        acc.as_mut_ptr().add(state * d),
+                    );
                 }
             }
         }
-        let mut first = 0;
-        while first < length {
-            let count = KEY_BLOCK.min(length - first);
-            for head in 0..qh {
-                let base = head / group * d + first * width;
-                let block = &weights[head * length + first..][..count];
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: as above; `block` holds `count` floats.
-                if d.is_multiple_of(16) {
-                    unsafe {
-                        decode_neon::weighted_sum(
-                            &mut sums[head * d..][..d],
-                            &cache.value[base..],
-                            width,
-                            block,
-                        );
-                    }
-                    continue;
-                }
-                scalar_weighted_sum(&mut sums[head * d..][..d], &cache.value, base, width, block);
-            }
-            first += count;
-        }
-        output[..qh * d].copy_from_slice(&sums);
+        piece
     }
 
     #[allow(
