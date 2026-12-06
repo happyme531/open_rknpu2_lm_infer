@@ -352,8 +352,9 @@ impl Dense {
                 h,
             )?
         };
-        // XR_HEAD_W8 projects a floating head from an INT8 copy on the NPU.
-        // That changes the logits a little; the floating head stays the default.
+        // The INT8 output-head copy is enabled by default for the supported
+        // dense path. OPEN_RKNPU2_LM_INFER_HEAD_W8=0 selects the exact
+        // floating-point head.
         let mut head = head;
         if head_w8::requested() && logits_scaling == 1.0 && batch_config.is_none() {
             head.enable_int8_copy(&backends[0])?;

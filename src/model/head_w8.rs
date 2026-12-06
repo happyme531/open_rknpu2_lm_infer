@@ -1,11 +1,11 @@
-//! Optional INT8 copy of a floating output head (XR_HEAD_W8).
+//! INT8 copy of a floating output head (enabled by default; OPEN_RKNPU2_LM_INFER_HEAD_W8=0 disables it).
 //!
 //! A floating head is projected row by row on the CPU, which streams its
 //! BF16 weights from memory for every step.  A symmetric per-row INT8 copy
-//! of the same weights lets the NPU do the step instead.  The copy changes
-//! every logit a little, so the floating head stays the default; with
-//! XR_HEAD_W8=debug the greedy token of both heads is compared and the
-//! differences are reported.
+//! of the same weights lets the NPU do the step instead. The copy slightly
+//! changes logits. Set OPEN_RKNPU2_LM_INFER_HEAD_W8=0 to use the floating
+//! head; set it to `debug` to compare both heads' greedy tokens and report
+//! differences.
 use super::{checkpoint::Tensor, cpu::Cpu};
 use crate::npu::{Backend, Linear, QuantMatrix};
 use anyhow::{Result, ensure};
@@ -24,10 +24,30 @@ pub(crate) struct HeadW8 {
 /// Rows of the floating weights in one quantization task.
 const ROW_BLOCK: usize = 64;
 
-/// Whether XR_HEAD_W8 asks for the copy.  Any value but `0` does; `debug`
-/// also counts the greedy tokens that differ from the floating head's.
+/// Whether to use the copy. It is enabled unless
+/// OPEN_RKNPU2_LM_INFER_HEAD_W8 is exactly `0`; `debug` also counts
+/// greedy-token differences from the floating head.
 pub(crate) fn requested() -> bool {
-    std::env::var_os("XR_HEAD_W8").is_some_and(|value| !value.is_empty() && value != "0")
+    enabled(std::env::var_os("OPEN_RKNPU2_LM_INFER_HEAD_W8").as_deref())
+}
+
+fn enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.map_or(true, |value| value != "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enabled;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn w8_head_is_enabled_by_default_and_can_be_disabled() {
+        assert!(enabled(None));
+        assert!(enabled(Some(OsStr::new("1"))));
+        assert!(enabled(Some(OsStr::new("debug"))));
+        assert!(enabled(Some(OsStr::new(""))));
+        assert!(!enabled(Some(OsStr::new("0"))));
+    }
 }
 
 /// Symmetric per-row INT8 codes laid out [input][row], as the packed runner
@@ -120,7 +140,8 @@ impl HeadW8 {
             exact,
             vocab,
             width,
-            debug: std::env::var_os("XR_HEAD_W8").is_some_and(|value| value == "debug"),
+            debug: std::env::var_os("OPEN_RKNPU2_LM_INFER_HEAD_W8")
+                .is_some_and(|value| value == "debug"),
             tokens: 0,
             different: 0,
         })
