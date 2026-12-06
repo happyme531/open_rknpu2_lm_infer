@@ -16,12 +16,85 @@ pub struct Attention {
 
 #[derive(Default)]
 pub(super) struct CpuKvCache {
-    key: Vec<f32>,
-    value: Vec<f32>,
+    // One contiguous token-major vector per KV head. CPU attention walks a
+    // single head across the context; keeping heads separate avoids stepping
+    // over other heads' cache lines for every token.
+    key: Vec<Vec<f32>>,
+    value: Vec<Vec<f32>>,
+    length: usize,
     /// Rows of K/V the native RK3562 cache holds.  It lags behind while the
     /// short-context steps run on the CPU, and is topped up from this copy
     /// before a step goes back to the NPU.
     native_len: usize,
+}
+
+impl CpuKvCache {
+    fn ensure_heads(&mut self, heads: usize) {
+        self.key.resize_with(heads, Vec::new);
+        self.value.resize_with(heads, Vec::new);
+    }
+
+    fn reserve(&mut self, heads: usize, dimension: usize, rows: usize) {
+        self.ensure_heads(heads);
+        let elements = rows * dimension;
+        for cache in self.key.iter_mut().chain(&mut self.value) {
+            cache.reserve(elements.saturating_sub(cache.len()));
+        }
+    }
+
+    fn append(
+        &mut self,
+        key: &[f32],
+        value: &[f32],
+        rows: usize,
+        position: usize,
+        heads: usize,
+        dimension: usize,
+    ) -> Result<()> {
+        ensure!(self.length == position, "CPU KV cache position mismatch");
+        ensure!(
+            key.len() == rows * heads * dimension && value.len() == key.len(),
+            "CPU KV append shape mismatch"
+        );
+        self.ensure_heads(heads);
+        for head in 0..heads {
+            ensure!(
+                self.key[head].len() == position * dimension
+                    && self.value[head].len() == position * dimension,
+                "CPU per-head KV cache position mismatch"
+            );
+            for row in 0..rows {
+                let source = (row * heads + head) * dimension;
+                self.key[head].extend_from_slice(&key[source..source + dimension]);
+                self.value[head].extend_from_slice(&value[source..source + dimension]);
+            }
+        }
+        self.length += rows;
+        Ok(())
+    }
+
+    fn truncate(&mut self, rows: usize, dimension: usize) {
+        for cache in self.key.iter_mut().chain(&mut self.value) {
+            cache.truncate(rows * dimension);
+        }
+        self.length = rows;
+    }
+
+    fn clear(&mut self) {
+        for cache in self.key.iter_mut().chain(&mut self.value) {
+            cache.clear();
+        }
+        self.length = 0;
+        self.native_len = 0;
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        self.key
+            .iter()
+            .chain(&self.value)
+            .map(|cache| cache.capacity() as u64 * 4)
+            .sum()
+    }
 }
 
 /// Whether a step of `rows` rows at `position` runs on the CPU.  The native
@@ -36,7 +109,7 @@ pub(super) fn cpu_attention(rows: usize, position: usize) -> bool {
 
 /// Rows of one piece of a CPU attention step.  The softmax state of the
 /// piece stays in the L1 cache while it walks the keys.
-const ROW_BLOCK: usize = 4;
+const ROW_BLOCK: usize = 8;
 /// Keys at least in one key range of a CPU attention step.
 const RANGE_KEYS: usize = 64;
 /// Maximum of a softmax state that has seen no key.  It is finite, so a lane
@@ -752,7 +825,6 @@ impl Attention {
         let (qh, kh, d) = (self.query_heads, self.kv_heads, self.dimension);
         let group = qh / kh;
         let row = qh * d;
-        let width = kh * d;
         // The kernels read the dimension four floats at a time.
         debug_assert!(d.is_multiple_of(4));
         // A lane of a tile is one row and query head of this KV head, numbered
@@ -769,7 +841,7 @@ impl Attention {
         // and heads of a piece are real, and a key past the end of the range
         // repeats its last row, which the lane then does not see.
         unsafe {
-            let (key, value) = (cache.key.as_ptr(), cache.value.as_ptr());
+            let (key, value) = (cache.key[head].as_ptr(), cache.value[head].as_ptr());
             let Piece { max, sum, acc } = &mut piece;
             let mut limits: Vec<[usize; 4]> = Vec::with_capacity(tiles);
             let mut queries: Vec<[*const f32; 4]> = Vec::with_capacity(tiles);
@@ -804,14 +876,14 @@ impl Attention {
                 #[cfg(target_arch = "aarch64")]
                 for index in first + 16..(first + 32).min(to) {
                     for line in 0..d / 16 {
-                        prefetch(key.add(index * width + head * d + line * 16));
-                        prefetch(value.add(index * width + head * d + line * 16));
+                        prefetch(key.add(index * d + line * 16));
+                        prefetch(value.add(index * d + line * 16));
                     }
                 }
                 let mut keys = [[std::ptr::null(); 4]; 4];
                 let mut values = [[std::ptr::null(); 4]; 4];
                 for t in 0..4 {
-                    let index = |b: usize| (first + t * 4 + b).min(to - 1) * width + head * d;
+                    let index = |b: usize| (first + t * 4 + b).min(to - 1) * d;
                     keys[t] = core::array::from_fn(|b| key.add(index(b)));
                     values[t] = core::array::from_fn(|b| value.add(index(b)));
                 }
@@ -1008,10 +1080,8 @@ impl Attention {
                 // the order `run` and `append` use.
                 let beyond = {
                     let mut cpu = cpu.lock().unwrap();
-                    let elements = length * self.kv_heads * self.dimension;
-                    ensure!(elements <= cpu.key.len(), "invalid CPU KV prefix length");
-                    cpu.key.truncate(elements);
-                    cpu.value.truncate(elements);
+                    ensure!(length <= cpu.length, "invalid CPU KV prefix length");
+                    cpu.truncate(length, self.dimension);
                     if cpu.native_len > length {
                         cpu.native_len = length;
                         true
@@ -1032,10 +1102,8 @@ impl Attention {
         }
         if let Some(cpu) = &self.cpu_cache {
             let mut cpu = cpu.lock().unwrap();
-            let elements = length * self.kv_heads * self.dimension;
-            ensure!(elements <= cpu.key.len(), "invalid CPU KV prefix length");
-            cpu.key.truncate(elements);
-            cpu.value.truncate(elements);
+            ensure!(length <= cpu.length, "invalid CPU KV prefix length");
+            cpu.truncate(length, self.dimension);
             return Ok(());
         }
         let cache = self.cache.lock().unwrap();
@@ -1053,9 +1121,7 @@ impl Attention {
         if let Some(cache) = &self.rk3562_cache {
             if let Some(cpu) = &self.cpu_cache {
                 let mut cpu = cpu.lock().unwrap();
-                cpu.key.clear();
-                cpu.value.clear();
-                cpu.native_len = 0;
+                cpu.clear();
             }
             return check(
                 unsafe {
@@ -1071,8 +1137,7 @@ impl Attention {
         }
         if let Some(cpu) = &self.cpu_cache {
             let mut cpu = cpu.lock().unwrap();
-            cpu.key.clear();
-            cpu.value.clear();
+            cpu.clear();
             return Ok(());
         }
         let cache = self.cache.lock().unwrap();
@@ -1099,13 +1164,13 @@ impl Attention {
             // The host copy behind the CPU attention steps is part of the bill.
             let host = self.cpu_cache.as_ref().map_or(0, |cpu| {
                 let cpu = cpu.lock().unwrap();
-                (cpu.key.capacity() + cpu.value.capacity()) as u64
-            }) * 4;
+                cpu.allocated_bytes()
+            });
             return Ok(capacity as u64 * self.kv_heads as u64 * self.dimension as u64 * 4 + host);
         }
         if let Some(cpu) = &self.cpu_cache {
             let cpu = cpu.lock().unwrap();
-            return Ok((cpu.key.capacity() + cpu.value.capacity()) as u64 * 4);
+            return Ok(cpu.allocated_bytes());
         }
         let cache = self.cache.lock().unwrap();
         let cache = cache.as_ref().expect("native KV cache missing");
@@ -1151,6 +1216,11 @@ impl Attention {
                 aligned <= i32::MAX as usize,
                 "RK3562 KV capacity is too large"
             );
+            if let Some(cpu) = &self.cpu_cache {
+                cpu.lock()
+                    .unwrap()
+                    .reserve(self.kv_heads, self.dimension, aligned);
+            }
             return check(
                 unsafe {
                     rk_npu_rk3562_kv_cache_reserve(cache.lock().unwrap().raw, aligned as i32)
@@ -1160,11 +1230,7 @@ impl Attention {
         }
         if let Some(cpu) = &self.cpu_cache {
             let mut cpu = cpu.lock().unwrap();
-            let elements = capacity * self.kv_heads * self.dimension;
-            let key_extra = elements.saturating_sub(cpu.key.len());
-            let value_extra = elements.saturating_sub(cpu.value.len());
-            cpu.key.reserve(key_extra);
-            cpu.value.reserve(value_extra);
+            cpu.reserve(self.kv_heads, self.dimension, capacity);
             return Ok(());
         }
         let cache = self.cache.lock().unwrap();
@@ -1217,12 +1283,7 @@ impl Attention {
             }
             if let Some(cpu) = &self.cpu_cache {
                 let mut cpu = cpu.lock().unwrap();
-                ensure!(
-                    cpu.key.len() == position * kh * d,
-                    "CPU KV cache position mismatch"
-                );
-                cpu.key.extend_from_slice(k);
-                cpu.value.extend_from_slice(v);
+                cpu.append(k, v, rows, position, kh, d)?;
             }
             check(
                 unsafe {
@@ -1242,18 +1303,7 @@ impl Attention {
         }
         if let Some(cpu) = &self.cpu_cache {
             let mut cpu = cpu.lock().unwrap();
-            let width = self.kv_heads * self.dimension;
-            ensure!(
-                k.len() == rows * width && v.len() == rows * width,
-                "CPU KV append shape mismatch"
-            );
-            ensure!(
-                cpu.key.len() == position * width,
-                "CPU KV cache position mismatch"
-            );
-            cpu.key.extend_from_slice(k);
-            cpu.value.extend_from_slice(v);
-            return Ok(());
+            return cpu.append(k, v, rows, position, self.kv_heads, self.dimension);
         }
         let cache = self.cache.lock().unwrap();
         let cache = cache.as_ref().expect("native KV cache missing");
@@ -1341,12 +1391,14 @@ impl Attention {
             let mut top_up: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
             if let Some(host) = &self.cpu_cache {
                 let mut host = host.lock().unwrap();
-                ensure!(
-                    host.key.len() == position * kv_width,
-                    "CPU KV cache position mismatch"
-                );
-                host.key.extend_from_slice(&k[..rows * kv_width]);
-                host.value.extend_from_slice(&v[..rows * kv_width]);
+                host.append(
+                    &k[..rows * kv_width],
+                    &v[..rows * kv_width],
+                    rows,
+                    position,
+                    kh,
+                    d,
+                )?;
                 if cpu_attention(rows, position) {
                     self.cpu_causal(&host, q, output, rows, position);
                     return Ok(());
@@ -1356,13 +1408,19 @@ impl Attention {
                     let mut khalf = vec![0u16; count * kv_width];
                     let mut vhalf = vec![0u16; count * kv_width];
                     for h in 0..kh {
-                        for r in 0..count {
-                            for j in 0..d {
-                                let dst = (h * count + r) * d + j;
-                                let src = ((first + r) * kh + h) * d + j;
-                                khalf[dst] = f16::from_f32(host.key[src]).to_bits();
-                                vhalf[dst] = f16::from_f32(host.value[src]).to_bits();
-                            }
+                        let dst = h * count * d;
+                        let src = first * d;
+                        for (target, value) in khalf[dst..dst + count * d]
+                            .iter_mut()
+                            .zip(&host.key[h][src..src + count * d])
+                        {
+                            *target = f16::from_f32(*value).to_bits();
+                        }
+                        for (target, value) in vhalf[dst..dst + count * d]
+                            .iter_mut()
+                            .zip(&host.value[h][src..src + count * d])
+                        {
+                            *target = f16::from_f32(*value).to_bits();
                         }
                     }
                     top_up.push((khalf, vhalf));
@@ -1458,12 +1516,8 @@ impl Attention {
                 "CPU GQA input/output shape mismatch"
             );
             let mut cache = cpu.lock().unwrap();
-            ensure!(
-                cache.key.len() == position * kv_width,
-                "CPU KV cache position mismatch"
-            );
-            cache.key.extend_from_slice(&k[..rows * kv_width]);
-            cache.value.extend_from_slice(&v[..rows * kv_width]);
+            ensure!(cache.length == position, "CPU KV cache position mismatch");
+            cache.append(k, v, rows, position, kh, d)?;
             let group = qh / kh;
             let scale = 1.0f32 / (d as f32).sqrt();
             let mut scores = Vec::with_capacity(position + rows);
@@ -1473,13 +1527,11 @@ impl Attention {
                 for head in 0..qh {
                     let kv_head = head / group;
                     let query = &q[r * q_width + head * d..r * q_width + (head + 1) * d];
-                    let key_base = kv_head * d;
                     let mut max_score = f32::NEG_INFINITY;
                     for (idx, score) in scores.iter_mut().enumerate() {
-                        let offset = idx * kv_width + key_base;
                         let dot: f32 = query
                             .iter()
-                            .zip(&cache.key[offset..offset + d])
+                            .zip(&cache.key[kv_head][idx * d..(idx + 1) * d])
                             .map(|(a, b)| a * b)
                             .sum();
                         *score = dot * scale;
@@ -1494,9 +1546,8 @@ impl Attention {
                     out.fill(0.0);
                     for (idx, &score) in scores.iter().enumerate() {
                         let weight = score / denom;
-                        let offset = idx * kv_width + key_base;
-                        for j in 0..d {
-                            out[j] += weight * cache.value[offset + j];
+                        for (j, value) in out.iter_mut().enumerate() {
+                            *value += weight * cache.value[kv_head][idx * d + j];
                         }
                     }
                 }
