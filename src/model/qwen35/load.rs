@@ -20,8 +20,10 @@ use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{sync::Arc, time::Instant};
 
-// Revision zero v3 caches contain only K512-sliced Qwen gate/up weights.
-pub(super) const EXPERT_PACKING_REVISION: u32 = 1;
+// Only H2048 gains a new gate/up layout. Keep other full-K caches reusable.
+pub(super) fn expert_packing_revision(hidden: usize) -> u32 {
+    if hidden == 2048 { 2 } else { 1 }
+}
 
 fn vector(loader: &QuantLoader, name: &str, width: usize) -> Result<Vec<f32>> {
     let tensor = loader.store.get(name)?;
@@ -111,7 +113,7 @@ pub(super) fn load(
             directory,
             crate::model::experts::store::Geometry {
                 native_version: crate::npu::Moe::blob_version(),
-                packing_revision: EXPERT_PACKING_REVISION,
+                packing_revision: expert_packing_revision(config.hidden_size),
                 layers: config.layers.len() - m.dense_layers,
                 experts: m.experts,
                 hidden: config.hidden_size,

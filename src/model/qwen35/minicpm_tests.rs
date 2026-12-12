@@ -1,16 +1,18 @@
 //! Real-checkpoint board checks; no device access in the default test suite.
-use super::{Qwen35, decoder::FeedForward};
+use super::Qwen35;
+#[cfg(feature = "model-minicpmv47")]
+use super::decoder::FeedForward;
+#[cfg(feature = "model-minicpmv47")]
+use crate::model::experts::store::{self, Geometry, Store, Writer};
 use crate::{
-    model::{
-        LanguageModel, ModelOptions,
-        experts::store::{self, Geometry, Store, Writer},
-    },
+    model::{LanguageModel, ModelOptions},
     validation::BoardLock,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::path::PathBuf;
 
+#[cfg(feature = "model-minicpmv47")]
 fn logits(model: &mut Qwen35, prefix: &[u32], batch: usize, trace: &str) -> Result<Vec<f32>> {
     if let Ok(directory) = std::env::var("MINICPM_TEST_TRACE") {
         model.weights.trace =
@@ -40,12 +42,14 @@ fn compare(a: &[f32], b: &[f32]) -> serde_json::Value {
     };
     json!({"nrmse":(delta/energy).sqrt(),"batch_top1":top(a),"scalar_top1":top(b)})
 }
+#[cfg(feature = "model-minicpmv47")]
 fn read_f32(path: &std::path::Path) -> Result<Vec<f32>> {
     Ok(std::fs::read(path)?
         .chunks_exact(4)
         .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
         .collect())
 }
+#[cfg(feature = "model-minicpmv47")]
 fn trace_differences(directory: &std::path::Path, layers: usize) -> Result<serde_json::Value> {
     let mut result = Vec::new();
     for mode in ["cpu-batch", "tf32-batch", "compensated-batch"] {
@@ -85,6 +89,7 @@ fn trace_differences(directory: &std::path::Path, layers: usize) -> Result<serde
     Ok(json!(result))
 }
 
+#[cfg(feature = "model-minicpmv47")]
 #[test]
 #[ignore = "requires MINICPM_TEST_MODEL, MINICPM_TEST_WINDOWS and RK3588"]
 fn minicpm_gdn_batch_reference_and_expert_export() -> Result<()> {
@@ -150,7 +155,9 @@ fn minicpm_gdn_batch_reference_and_expert_export() -> Result<()> {
         };
         let geometry = Geometry {
             native_version: crate::npu::Moe::blob_version(),
-            packing_revision: super::load::EXPERT_PACKING_REVISION,
+            packing_revision: super::load::expert_packing_revision(
+                model.weights.config.hidden_size,
+            ),
             layers: model.weights.layers.len(),
             experts: m.experts,
             hidden: model.weights.config.hidden_size,
@@ -197,12 +204,30 @@ fn minicpm_gdn_batch_reference_and_expert_export() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "model-minicpmv47")]
 #[test]
 #[ignore = "requires MINICPM_TEST_MODEL, MINICPM_TEST_STORE, MINICPM_TEST_WINDOWS and RK3588"]
 fn minicpm_stream_resident_equivalence() -> Result<()> {
+    stream_resident_equivalence(None, true)
+}
+
+#[cfg(feature = "model-minicpm5-moe")]
+#[test]
+#[ignore = "requires MINICPM_TEST_MODEL, MINICPM_TEST_STORE, MINICPM_TEST_WINDOWS and RK3588"]
+fn minicpm5_top16_stream_resident_equivalence() -> Result<()> {
+    // This arithmetic check also runs with a tmpfs expert store.
+    stream_resident_equivalence(Some(("minicpm5_moe", 16)), false)
+}
+
+fn stream_resident_equivalence(required: Option<(&str, usize)>, direct: bool) -> Result<()> {
     let _lock = BoardLock::acquire()?;
     let windows: Vec<Vec<u32>> =
         serde_json::from_slice(&std::fs::read(std::env::var("MINICPM_TEST_WINDOWS")?)?)?;
+    let window = windows
+        .first()
+        .and_then(|w| w.get(..132))
+        .context("expected 128 prompt tokens and four continuation tokens")?;
+    let steps = || std::iter::once(&window[..128]).chain(window[128..].chunks(1));
     let mut options = ModelOptions {
         path: std::env::var("MINICPM_TEST_MODEL")?.into(),
         context: 512,
@@ -221,6 +246,7 @@ fn minicpm_stream_resident_equivalence() -> Result<()> {
         speculation: Default::default(),
         experts: crate::model::experts::Options {
             cache: Some(std::env::var("MINICPM_TEST_STORE")?.into()),
+            direct,
             ..Default::default()
         },
     };
@@ -228,33 +254,53 @@ fn minicpm_stream_resident_equivalence() -> Result<()> {
     let mut reference = Vec::new();
     {
         let mut resident = Qwen35::load(options.clone())?;
+        ensure!(
+            resident.weights.paging.is_none(),
+            "expected resident experts"
+        );
+        if let Some((arch, top)) = required {
+            ensure!(
+                resident.info().architecture == arch
+                    && resident
+                        .weights
+                        .config
+                        .moe()
+                        .is_some_and(|m| m.top_k == top),
+                "expected {arch} with top-{top} routing"
+            );
+        }
         resident.reserve(512)?;
         resident.prepare(128)?;
-        reference.push(resident.forward(&windows[0][..128])?.to_vec());
-        for token in &windows[0][128..132] {
-            reference.push(resident.forward(&[*token])?.to_vec());
+        for tokens in steps() {
+            reference.push(resident.forward(tokens)?.to_vec());
         }
     }
     options.experts.storage = crate::model::experts::Storage::Stream;
     let mut streamed = Qwen35::load(options)?;
+    ensure!(
+        streamed.weights.paging.is_some(),
+        "expected streamed experts"
+    );
     streamed.reserve(512)?;
     streamed.prepare(128)?;
+    let vocab = streamed.info().vocab_size;
     let mut report = Vec::new();
-    for (step, expected) in reference.iter().enumerate() {
-        let tokens = if step == 0 {
-            &windows[0][..128]
-        } else {
-            &windows[0][127 + step..128 + step]
-        };
+    for (step, (tokens, expected)) in steps().zip(&reference).enumerate() {
         let actual = streamed.forward(tokens)?;
-        report.push(compare(expected, actual));
         ensure!(
-            expected == actual,
-            "resident/streamed expert arithmetic differs at step {step}: {}",
-            report.last().unwrap()
+            expected.len() == vocab && actual.len() == vocab,
+            "incomplete logits at step {step}"
         );
+        for (id, (&a, &b)) in expected.iter().zip(actual).enumerate() {
+            ensure!(
+                a.is_finite() && a.to_bits() == b.to_bits(),
+                "step {step}, token {id}: resident {a:?}, streamed {b:?}"
+            );
+        }
+        report.push(compare(expected, actual));
     }
-    let report = json!({"comparisons":report,"stats":streamed.stats()});
+    let report = json!({"comparisons":report,"bit_equal":true,
+        "compared_logits":reference.len() * vocab,"stats":streamed.stats()});
     println!("streamed equivalence: {report}");
     if let Ok(path) = std::env::var("MINICPM_TEST_REPORT") {
         std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;

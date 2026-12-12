@@ -50,8 +50,10 @@ pub(super) struct Routed {
     pruning_decode: pruning::Stats,
 }
 
-// The current native grouped workspace accepts up to eight routes per token.
-const NATIVE_TOP_K: usize = 8;
+// Keep the original grouping for configurations wider than the W4 kernel.
+fn resident_width(top: usize) -> usize {
+    if top <= 16 { top } else { 8 }
+}
 
 struct Mlp {
     gate_up: Projection,
@@ -136,24 +138,33 @@ impl Bank {
         let top = ids.len() / rows;
         let h = input.len() / rows;
         match self {
-            Self::Resident(bank) if top <= NATIVE_TOP_K => {
-                bank.run(input, ids, weights, output, rows)
+            Self::Resident(bank) if top == resident_width(top) => {
+                // Split only across tokens. Grouping ranks changes rounding
+                // relative to the rank-ordered reduction of paged experts.
+                for start in (0..rows).step_by(bank.max_rows()) {
+                    let end = (start + bank.max_rows()).min(rows);
+                    bank.run(
+                        &input[start * h..end * h],
+                        &ids[start * top..end * top],
+                        &weights[start * top..end * top],
+                        &mut output[start * h..end * h],
+                        end - start,
+                    )?;
+                }
+                Ok(())
             }
             Self::Resident(bank) => {
-                // TODO: Reduce routes in the same order as paging and add a
-                // logits regression using the same packed store in both modes.
-                // Summing each group separately changes rounding that later
-                // dynamic quantization can amplify.
+                let group = resident_width(top);
                 output.fill(0.);
                 scratch.projected.resize(output.len(), 0.);
-                scratch.ids.resize(rows * NATIVE_TOP_K, 0);
-                scratch.weights.resize(rows * NATIVE_TOP_K, 0.);
-                for start in (0..top).step_by(NATIVE_TOP_K) {
-                    let width = (top - start).min(NATIVE_TOP_K);
+                scratch.ids.resize(rows * group, 0);
+                scratch.weights.resize(rows * group, 0.);
+                for start in (0..top).step_by(group) {
+                    let width = (top - start).min(group);
                     scratch.weights.fill(0.);
                     for row in 0..rows {
                         let src = row * top + start;
-                        let dst = row * NATIVE_TOP_K;
+                        let dst = row * group;
                         scratch.ids[dst..dst + width].copy_from_slice(&ids[src..src + width]);
                         scratch.weights[dst..dst + width]
                             .copy_from_slice(&weights[src..src + width]);
@@ -258,7 +269,7 @@ impl Routed {
         let (m, record) = c.routed_layer(index).expect("routed layer configuration");
         let h = c.hidden_size;
         let f = m.intermediate;
-        let top = m.top_k.min(NATIVE_TOP_K);
+        let top = resident_width(m.top_k);
         let name = format!("{p}.mlp.experts");
         let experts = if let Some(paging) = paging {
             Bank::Paged(Box::new(Paged::new(

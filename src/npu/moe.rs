@@ -11,6 +11,7 @@ pub struct Moe {
     weights: Handle<rk_npu_moe_w8_weights>,
     owner: Backend,
     key: Key,
+    max_rows: usize,
 }
 
 /// Main-thread owner of staging storage; no compute workspace is allocated.
@@ -176,6 +177,15 @@ impl Backend {
             [1, 3, 7].contains(&b.options.npu_mask),
             "grouped MoE requires NPU mask 1/3/7"
         );
+        // Keep the same maximum number of assignments as a top-8 workspace.
+        // A single core has to gather both nibbles of every assignment.
+        let max_rows = if top > 8 {
+            b.options
+                .chunk
+                .min(if b.options.npu_mask == 1 { 64 } else { 128 })
+        } else {
+            b.options.chunk
+        };
         let mut config = rk_npu_moe_w8_config::default();
         unsafe {
             rk_npu_moe_w8_config_init(
@@ -185,7 +195,7 @@ impl Backend {
                 e as i32,
                 i32::from(shared),
                 top as i32,
-                b.options.chunk as i32,
+                max_rows as i32,
             )
         };
         config.npu_cores = b.options.npu_mask.count_ones() as i32;
@@ -215,6 +225,7 @@ impl Backend {
             weights,
             owner: self.clone(),
             key,
+            max_rows,
         })
     }
 }
@@ -328,7 +339,7 @@ impl Moe {
         )
     }
     pub fn max_rows(&self) -> usize {
-        self.owner.0.lock().unwrap().options.chunk
+        self.max_rows
     }
     pub fn run(
         &self,

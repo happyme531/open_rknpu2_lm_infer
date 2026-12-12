@@ -26,7 +26,10 @@ pub use runtime::Qwen35;
 
 #[cfg(all(test, feature = "model-minicpmv47"))]
 mod minicpm_spec_tests;
-#[cfg(all(test, feature = "model-minicpmv47"))]
+#[cfg(all(
+    test,
+    any(feature = "model-minicpmv47", feature = "model-minicpm5-moe")
+))]
 mod minicpm_tests;
 #[cfg(all(test, feature = "model-minicpmv47"))]
 mod paging_tests;
