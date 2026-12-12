@@ -153,17 +153,12 @@ fn minicpm_gdn_batch_reference_and_expert_export() -> Result<()> {
             FeedForward::Routed(m) => m,
             _ => anyhow::bail!("expected routed layer"),
         };
-        let geometry = Geometry {
-            native_version: crate::npu::Moe::blob_version(),
-            packing_revision: super::load::expert_packing_revision(
-                model.weights.config.hidden_size,
-            ),
-            layers: model.weights.layers.len(),
-            experts: m.experts,
-            hidden: model.weights.config.hidden_size,
-            intermediate: model.weights.config.intermediate_size,
-            down_bits: 4,
-        };
+        let geometry = Geometry::w4(
+            model.weights.layers.len(),
+            m.experts,
+            model.weights.config.hidden_size,
+            m.intermediate,
+        )?;
         ensure!(
             model.loader.source_stamps()? == stamps,
             "checkpoint changed before expert export"

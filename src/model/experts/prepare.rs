@@ -43,7 +43,7 @@ pub fn open(
             gate.push(g);
             down.push(d);
         }
-        let bank = backend.load_moe_full_k(&gate, &down, 1)?;
+        let bank = backend.load_moe(&gate, &down, 1)?;
         drop((gate, down));
         if writer.is_none() {
             writer = Some(Writer::create(

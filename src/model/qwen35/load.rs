@@ -20,11 +20,6 @@ use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{sync::Arc, time::Instant};
 
-// Only H2048 gains a new gate/up layout. Keep other full-K caches reusable.
-pub(super) fn expert_packing_revision(hidden: usize) -> u32 {
-    if hidden == 2048 { 2 } else { 1 }
-}
-
 fn vector(loader: &QuantLoader, name: &str, width: usize) -> Result<Vec<f32>> {
     let tensor = loader.store.get(name)?;
     tensor.require_shape(&[width], name)?;
@@ -83,7 +78,7 @@ pub(super) fn load(
             if matches!(m.layout, ExpertLayout::Stacked) {
                 return Ok(true);
             }
-            if !crate::npu::Moe::supports_geometry(config.hidden_size, m.intermediate)
+            if crate::npu::Moe::packing_revision(config.hidden_size, m.intermediate).is_none()
                 || (!grouped_mask && options.experts.cache.is_none())
             {
                 return Ok(false);
@@ -111,15 +106,12 @@ pub(super) fn load(
         );
         Some(crate::model::experts::prepare::open(
             directory,
-            crate::model::experts::store::Geometry {
-                native_version: crate::npu::Moe::blob_version(),
-                packing_revision: expert_packing_revision(config.hidden_size),
-                layers: config.layers.len() - m.dense_layers,
-                experts: m.experts,
-                hidden: config.hidden_size,
-                intermediate: m.intermediate,
-                down_bits: 4,
-            },
+            crate::model::experts::store::Geometry::w4(
+                config.layers.len() - m.dense_layers,
+                m.experts,
+                config.hidden_size,
+                m.intermediate,
+            )?,
             &options,
             || loader.source_stamps(),
             |record, expert| {

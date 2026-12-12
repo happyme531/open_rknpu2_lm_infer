@@ -50,11 +50,6 @@ pub(super) struct Routed {
     pruning_decode: pruning::Stats,
 }
 
-// Keep the original grouping for configurations wider than the W4 kernel.
-fn resident_width(top: usize) -> usize {
-    if top <= 16 { top } else { 8 }
-}
-
 struct Mlp {
     gate_up: Projection,
     down: Linear,
@@ -90,7 +85,6 @@ pub(super) struct Scratch {
     predicted: Routes,
     original: Vec<f32>,
     ids: Vec<i32>,
-    weights: Vec<f32>,
     selected: Vec<f32>,
     projected: Vec<f32>,
     gate_up: Vec<f32>,
@@ -105,7 +99,6 @@ impl Scratch {
             + self.predicted.allocated_bytes()
             + [
                 &self.original,
-                &self.weights,
                 &self.selected,
                 &self.projected,
                 &self.gate_up,
@@ -138,48 +131,7 @@ impl Bank {
         let top = ids.len() / rows;
         let h = input.len() / rows;
         match self {
-            Self::Resident(bank) if top == resident_width(top) => {
-                // Split only across tokens. Grouping ranks changes rounding
-                // relative to the rank-ordered reduction of paged experts.
-                for start in (0..rows).step_by(bank.max_rows()) {
-                    let end = (start + bank.max_rows()).min(rows);
-                    bank.run(
-                        &input[start * h..end * h],
-                        &ids[start * top..end * top],
-                        &weights[start * top..end * top],
-                        &mut output[start * h..end * h],
-                        end - start,
-                    )?;
-                }
-                Ok(())
-            }
-            Self::Resident(bank) => {
-                let group = resident_width(top);
-                output.fill(0.);
-                scratch.projected.resize(output.len(), 0.);
-                scratch.ids.resize(rows * group, 0);
-                scratch.weights.resize(rows * group, 0.);
-                for start in (0..top).step_by(group) {
-                    let width = (top - start).min(group);
-                    scratch.weights.fill(0.);
-                    for row in 0..rows {
-                        let src = row * top + start;
-                        let dst = row * group;
-                        scratch.ids[dst..dst + width].copy_from_slice(&ids[src..src + width]);
-                        scratch.weights[dst..dst + width]
-                            .copy_from_slice(&weights[src..src + width]);
-                    }
-                    bank.run(
-                        input,
-                        &scratch.ids,
-                        &scratch.weights,
-                        &mut scratch.projected,
-                        rows,
-                    )?;
-                    cpu.add(output, &scratch.projected);
-                }
-                Ok(())
-            }
+            Self::Resident(bank) => bank.run(input, ids, weights, output, rows),
             Self::Projected(experts) => {
                 scratch.assignments.resize_with(experts.len(), Vec::new);
                 for assignments in &mut scratch.assignments {
@@ -269,7 +221,7 @@ impl Routed {
         let (m, record) = c.routed_layer(index).expect("routed layer configuration");
         let h = c.hidden_size;
         let f = m.intermediate;
-        let top = resident_width(m.top_k);
+        let top = m.top_k;
         let name = format!("{p}.mlp.experts");
         let experts = if let Some(paging) = paging {
             Bank::Paged(Box::new(Paged::new(
@@ -292,7 +244,7 @@ impl Routed {
                 gate.push(g);
                 down.push(d);
             }
-            let experts = backend.load_moe_full_k(&gate, &down, top)?;
+            let experts = backend.load_moe(&gate, &down, top)?;
             drop((gate, down));
             loader.store.release_pages()?;
             Bank::Resident(experts)

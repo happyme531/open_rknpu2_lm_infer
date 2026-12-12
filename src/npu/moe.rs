@@ -69,7 +69,7 @@ impl ImportBank {
 
 impl Backend {
     pub fn load_moe(&self, gate: &[QuantMatrix], down: &[QuantMatrix], top: usize) -> Result<Moe> {
-        self.load_moe_impl(gate, down, top, None, false)
+        self.load_moe_impl(gate, down, top, None)
     }
 
     pub fn load_moe_with_shared(
@@ -79,16 +79,7 @@ impl Backend {
         top: usize,
         shared: (&QuantMatrix, &QuantMatrix),
     ) -> Result<Moe> {
-        self.load_moe_impl(gate, down, top, Some(shared), false)
-    }
-
-    pub(crate) fn load_moe_full_k(
-        &self,
-        gate: &[QuantMatrix],
-        down: &[QuantMatrix],
-        top: usize,
-    ) -> Result<Moe> {
-        self.load_moe_impl(gate, down, top, None, true)
+        self.load_moe_impl(gate, down, top, Some(shared))
     }
 
     fn load_moe_impl(
@@ -97,7 +88,6 @@ impl Backend {
         down: &[QuantMatrix],
         top: usize,
         shared: Option<(&QuantMatrix, &QuantMatrix)>,
-        full_k: bool,
     ) -> Result<Moe> {
         ensure!(
             !gate.is_empty() && gate.len() == down.len(),
@@ -132,10 +122,8 @@ impl Backend {
         self.moe_bank((h, f, e, top, shared.is_some()), |domain, config| unsafe {
             if shared.is_some() {
                 rk_npu_moe_w4_weights_create(domain, config, experts.as_ptr())
-            } else if full_k {
-                rk_npu_moe_quant_weights_create_full_k(domain, config, experts.as_ptr())
             } else {
-                rk_npu_moe_quant_weights_create(domain, config, experts.as_ptr())
+                rk_npu_moe_quant_weights_create_full_k(domain, config, experts.as_ptr())
             }
         })
     }
@@ -177,15 +165,7 @@ impl Backend {
             [1, 3, 7].contains(&b.options.npu_mask),
             "grouped MoE requires NPU mask 1/3/7"
         );
-        // Keep the same maximum number of assignments as a top-8 workspace.
-        // A single core has to gather both nibbles of every assignment.
-        let max_rows = if top > 8 {
-            b.options
-                .chunk
-                .min(if b.options.npu_mask == 1 { 64 } else { 128 })
-        } else {
-            b.options.chunk
-        };
+        let max_rows = b.options.chunk;
         let mut config = rk_npu_moe_w8_config::default();
         unsafe {
             rk_npu_moe_w8_config_init(
@@ -251,13 +231,11 @@ fn shared_expert(
 }
 
 impl Moe {
-    #[cfg(feature = "backend-qwen35")]
-    pub(crate) fn supports_geometry(hidden: usize, intermediate: usize) -> bool {
-        // Keep these bounds in sync with native valid_w4 and I4_N_TILE_MAX.
-        (64..=8128).contains(&hidden)
-            && hidden.is_multiple_of(64)
-            && (64..=512).contains(&intermediate)
-            && intermediate.is_multiple_of(64)
+    pub(crate) fn packing_revision(hidden: usize, intermediate: usize) -> Option<u32> {
+        let (h, f) = (hidden.try_into().ok()?, intermediate.try_into().ok()?);
+        let mut revision = 0;
+        let rc = unsafe { rk_npu_moe_quant_query(h, f, &mut revision) };
+        (rc == 0).then_some(revision)
     }
 
     pub(crate) fn import_bank(&self, slots: usize) -> Result<ImportBank> {

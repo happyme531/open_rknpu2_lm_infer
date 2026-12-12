@@ -27,6 +27,30 @@ pub struct Geometry {
     pub intermediate: usize,
     pub down_bits: u32,
 }
+
+impl Geometry {
+    pub(crate) fn w4(
+        layers: usize,
+        experts: usize,
+        hidden: usize,
+        intermediate: usize,
+    ) -> Result<Self> {
+        let packing_revision = crate::npu::Moe::packing_revision(hidden, intermediate)
+            .with_context(|| {
+                format!("unsupported W4 expert dimensions H={hidden}, F={intermediate}")
+            })?;
+        Ok(Self {
+            native_version: crate::npu::Moe::blob_version(),
+            packing_revision,
+            layers,
+            experts,
+            hidden,
+            intermediate,
+            down_bits: 4,
+        })
+    }
+}
+
 fn is_zero(revision: &u32) -> bool {
     *revision == 0
 }
@@ -295,6 +319,20 @@ impl Drop for Record {
 #[cfg(test)]
 mod buffer_tests {
     use super::*;
+
+    #[test]
+    fn native_w4_geometry_selects_the_cache_policy() -> Result<()> {
+        let g = Geometry::w4(40, 256, 2048, 512)?;
+        assert_eq!(
+            (g.native_version, g.packing_revision, g.down_bits),
+            (3, 2, 4)
+        );
+        assert_eq!(Geometry::w4(23, 128, 1536, 512)?.packing_revision, 2);
+        assert_eq!(Geometry::w4(1, 8, 1024, 64)?.packing_revision, 1);
+        assert!(Geometry::w4(1, 8, 8192, 64).is_err());
+        assert!(Geometry::w4(1, 8, 2048, 576).is_err());
+        Ok(())
+    }
 
     #[test]
     fn returned_buffers_are_overwritten_before_reuse() -> Result<()> {

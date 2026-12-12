@@ -136,10 +136,7 @@ impl Config {
                 top_k: dimension(text, "num_experts_per_tok")?,
                 shared_intermediate: dimension(text, "shared_expert_intermediate_size")?,
             };
-            ensure!(
-                m.top_k <= m.experts && m.top_k <= 8,
-                "invalid routed expert count"
-            );
+            ensure!(m.top_k <= m.experts, "invalid routed expert count");
             FfnConfig::Routed(m)
         } else {
             FfnConfig::Dense
@@ -302,7 +299,7 @@ mod tests {
     #[cfg(feature = "model-minicpmv47")]
     #[test]
     fn minicpmv47_hybrid_moe_configuration() {
-        let raw = serde_json::from_str(include_str!(
+        let mut raw: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/minicpmv47/config.json"
         ))
         .unwrap();
@@ -320,6 +317,10 @@ mod tests {
         let m = c.moe().unwrap();
         assert_eq!((m.experts, m.top_k, m.shared_intermediate), (256, 8, 512));
         assert_eq!(c.text_prefix, "model.language_model");
+        raw["text_config"]["num_experts_per_tok"] = 17.into();
+        assert_eq!(Config::parse(&raw).unwrap().moe().unwrap().top_k, 17);
+        raw["text_config"]["num_experts_per_tok"] = 257.into();
+        assert!(Config::parse(&raw).is_err());
     }
 
     fn official() -> Value {

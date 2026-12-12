@@ -95,15 +95,12 @@ pub(super) fn load(options: ModelOptions, raw: serde_json::Value) -> Result<Ling
         .map(|directory| {
             experts::prepare::open(
                 directory,
-                experts::store::Geometry {
-                    native_version: crate::npu::Moe::blob_version(),
-                    packing_revision: 0,
-                    layers: config.layers - config.dense_layers,
-                    experts: config.experts,
-                    hidden: config.hidden,
-                    intermediate: config.intermediate,
-                    down_bits: 4,
-                },
+                experts::store::Geometry::w4(
+                    config.layers - config.dense_layers,
+                    config.experts,
+                    config.hidden,
+                    config.intermediate,
+                )?,
                 &options,
                 || weights.source_stamps(),
                 |layer, expert| {
