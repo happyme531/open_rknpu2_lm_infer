@@ -191,6 +191,33 @@ pub struct ModelArgs {
     pub spec_draft_p_min: f64,
     #[arg(long, global = true, value_enum, default_value = "greedy")]
     pub spec_draft_sampling: DraftSampling,
+    #[arg(
+        long,
+        global = true,
+        help = "Disable lossless adaptive speculative length and intra-step confidence truncation"
+    )]
+    pub no_spec_adaptive: bool,
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 2,
+        help = "Minimum draft length for adaptive speculative decoding (>= 1)"
+    )]
+    pub spec_adaptive_min: usize,
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 0.10,
+        help = "Marginal per-row verify cost ratio alpha for adaptive speculative decoding (0..2)"
+    )]
+    pub spec_adaptive_row_cost: f64,
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 0.08,
+        help = "Cumulative survival probability floor for adaptive speculative decoding (0..1)"
+    )]
+    pub spec_adaptive_p_surv_min: f64,
 }
 fn parse_checkpoint_capacity(s: &str) -> std::result::Result<usize, String> {
     s.parse::<i32>()
@@ -300,6 +327,10 @@ impl ModelArgs {
             max_draft: self.spec_draft_n_max,
             p_min: self.spec_draft_p_min,
             sampling: self.spec_draft_sampling,
+            adaptive: !self.no_spec_adaptive,
+            adaptive_min_draft: self.spec_adaptive_min,
+            adaptive_row_cost: self.spec_adaptive_row_cost,
+            adaptive_p_surv_min: self.spec_adaptive_p_surv_min,
         };
         speculation.validate(self.chunk)?;
         let path = self
@@ -1184,6 +1215,10 @@ mod tests {
         let options = cli.model.options().unwrap();
         assert_eq!(options.speculation.window(), 0);
         assert_eq!(options.speculation.p_min, 0.);
+        assert!(options.speculation.adaptive);
+        let no_adapt = parse(&["infer", "-m", "model", "--no-spec-adaptive", "run"]);
+        let no_adapt_opts = no_adapt.model.options().unwrap();
+        assert!(!no_adapt_opts.speculation.adaptive);
         let disabled = parse(&[
             "infer",
             "-m",

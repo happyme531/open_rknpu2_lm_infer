@@ -469,18 +469,41 @@ fn run_generation(
     let mut replay_rows = 0;
     let mut repair_rows = 0;
     let mut events = Vec::new();
+    let mut adaptive_spec =
+        crate::speculative::adaptive::AdaptiveSpecState::new(model.speculation_adaptive());
     progress.decoding();
     while output.reason().is_none() {
         ensure!(!job.cancel.load(Ordering::Relaxed), "generation cancelled");
         let before = output.generated();
         let call = Instant::now();
         let round = if let Some(anchor) = pending.filter(|_| model.speculation_window() > 0) {
-            Some(crate::speculative::run_round(
+            let plan =
+                adaptive_spec.plan_step(model.speculation_window(), model.speculation_p_min());
+            let options = if let Some(p) = plan {
+                crate::speculative::DraftOptions {
+                    max_draft_override: Some(p.max_draft),
+                    p_min: p.p_min,
+                    p_min_adapt: p.p_min_adapt,
+                    p_min_ext: p.p_min_ext,
+                    base_pos: p.base_pos,
+                    adaptive_len: Some(p.adaptive_len),
+                    sampling: model.speculation_sampling(),
+                    ..Default::default()
+                }
+            } else {
+                crate::speculative::DraftOptions {
+                    p_min: model.speculation_p_min(),
+                    sampling: model.speculation_sampling(),
+                    ..Default::default()
+                }
+            };
+            Some(crate::speculative::run_round_with_options(
                 model,
                 &mut sampler,
                 anchor,
                 job.request.max_tokens - before,
                 &job.cancel,
+                options,
             )?)
         } else {
             None
@@ -522,6 +545,21 @@ fn run_generation(
             let repair_start = Instant::now();
             model.finish_verification(emitted)?;
             repair_ms += repair_start.elapsed().as_secs_f64() * 1000.;
+            adaptive_spec.observe_round(crate::speculative::adaptive::RoundObservation {
+                caller_n_max: model.speculation_window(),
+                planned_drafts: if round.parallel_draft {
+                    round.planned_drafts
+                } else {
+                    round.draft_attempts
+                },
+                verified_drafts: round.inputs.len() - 1,
+                accepted: round.accepted,
+                draft_ms: round.draft_ms,
+                verify_ms: round.verify_ms,
+                truncated_drafts: round.truncated_drafts,
+                fallback_invalid: round.adaptive_fallback_invalid,
+                moe: model.moe_step_telemetry(),
+            });
             let vocab = model.info().vocab_size;
             cache.logits.clear();
             cache
@@ -595,6 +633,7 @@ fn run_generation(
             "target_consumed_tokens":model.position(),"decode_consumed_tokens":consumed_tokens,"emitted_tokens":generated,
             "replay_rows":replay_rows,"draft_repair_rows":repair_rows,"fallback_reason":null,
             "mtp_draft_ms":draft_ms,"mtp_verify_ms":verify_ms,"mtp_repair_ms":repair_ms,
+            "spec_adaptive":adaptive_spec.stats(),
             "generation_ms":start.elapsed().as_secs_f64()*1000.0}),
         stats: model.stats(),
     };

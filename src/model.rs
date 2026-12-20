@@ -257,6 +257,15 @@ pub trait LanguageModel {
     fn speculation_sampling(&self) -> crate::sampling::DraftSampling {
         crate::sampling::DraftSampling::Greedy
     }
+    fn speculation_adaptive(&self) -> crate::speculative::adaptive::AdaptiveSpecConfig {
+        crate::speculative::adaptive::AdaptiveSpecConfig {
+            enabled: false,
+            ..Default::default()
+        }
+    }
+    fn moe_step_telemetry(&self) -> Option<crate::speculative::adaptive::MoEStepTelemetry> {
+        None
+    }
     fn draft_logits(
         &mut self,
         _token: u32,

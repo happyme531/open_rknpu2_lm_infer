@@ -239,6 +239,7 @@ fn main() -> Result<()> {
             collect_confidence: args.trace_draft_confidence,
             sampling: args.draft_sampling,
             confidence_top_k: args.draft_confidence_top_k,
+            ..Default::default()
         };
         m.reset()?;
         if m.speculation_window() != draft {

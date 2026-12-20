@@ -584,6 +584,9 @@ impl LanguageModel for Qwen35 {
     fn speculation_sampling(&self) -> crate::sampling::DraftSampling {
         self.options.speculation.sampling
     }
+    fn speculation_adaptive(&self) -> crate::speculative::adaptive::AdaptiveSpecConfig {
+        self.options.speculation.adaptive_config()
+    }
     fn draft_logits(&mut self, token: u32, cancel: &AtomicBool) -> Result<&[f32]> {
         ensure!(!cancel.load(Ordering::Relaxed), "generation cancelled");
         ensure!(

@@ -246,6 +246,70 @@ fn parallel_corrections_use_previous_proposal_and_learned_confidence() -> Result
 }
 
 #[test]
+fn adaptive_len_still_honors_static_p_min_before_min_draft() -> Result<()> {
+    use crate::speculative::{DraftOptions, adaptive::AdaptiveLenOptions, run_round_with_options};
+    let mut model = Model::new(3, 0, 100);
+    model.parallel = true;
+    model.draft_adjust = vec![(3, 4, 0.95), (4, 1, 0.2), (1, 2, 0.99)];
+    model.forward(&[1, 2])?;
+    let mut sampler = Sampler::new(greedy(), 5, &[1, 2, 3])?;
+    let round = run_round_with_options(
+        &mut model,
+        &mut sampler,
+        3,
+        8,
+        &AtomicBool::new(false),
+        DraftOptions {
+            p_min: 0.5,
+            p_min_adapt: 0.2,
+            adaptive_len: Some(AdaptiveLenOptions {
+                min_draft: 2,
+                row_cost_ratio: 0.10,
+                p_surv_min: 0.08,
+            }),
+            collect_confidence: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(round.inputs, [3, 4]);
+    assert!(round.confidence_stopped);
+    Ok(())
+}
+
+#[test]
+fn adaptive_len_skips_confidence_when_budget_cannot_truncate() -> Result<()> {
+    use crate::speculative::{DraftOptions, adaptive::AdaptiveLenOptions, run_round_with_options};
+    let mut model = Model::new(4, 0, 100);
+    model.forward(&[1, 2])?;
+    let mut sampler = Sampler::new(greedy(), 5, &[1, 2, 3])?;
+    let round = run_round_with_options(
+        &mut model,
+        &mut sampler,
+        3,
+        8,
+        &AtomicBool::new(false),
+        DraftOptions {
+            max_draft_override: Some(2),
+            p_min: 0.0,
+            p_min_adapt: 0.25,
+            adaptive_len: Some(AdaptiveLenOptions {
+                min_draft: 2,
+                row_cost_ratio: 0.10,
+                p_surv_min: 0.08,
+            }),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(round.planned_drafts, 2);
+    assert_eq!(round.inputs.len(), 3);
+    assert!(
+        round.draft_confidence.is_empty(),
+        "confidence should be skipped when planned_drafts <= min_draft and static p_min == 0"
+    );
+    Ok(())
+}
+
+#[test]
 fn learned_cutoff_uses_round_options_and_corrects_kept_low_rows() -> Result<()> {
     use crate::speculative::{DraftOptions, run_round_with_options};
     for keep in [false, true] {
