@@ -137,11 +137,12 @@ pub(super) fn load(
         let store = expert_store.as_ref().ok_or_else(|| {
             anyhow::anyhow!("streaming requires a MoE checkpoint and --expert-store")
         })?;
-        Some(crate::model::experts::paged::Paging::new(
-            &options,
-            store.clone(),
-            expert_slots,
-        )?)
+        let paging =
+            crate::model::experts::paged::Paging::new(&options, store.clone(), expert_slots)?;
+        if let Some(m) = moe {
+            paging.set_top_k(m.top_k);
+        }
+        Some(paging)
     } else {
         None
     };

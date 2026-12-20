@@ -360,24 +360,16 @@ impl Routed {
         })?;
         if rows <= DECODE_BATCH_MAX_ROWS
             && let (Some((router, next)), Some(paging)) = (&self.prediction, paging)
+            && paging.should_run_les()
         {
             timings.stage(Phase::Cpu, "target LES router", || {
                 router.run(e.cpu, input, &mut scratch.predicted);
                 for row in scratch.predicted.weights.chunks_exact_mut(router.top) {
                     pruning::apply(row, self.min_weight);
                 }
-                scratch.ids.clear();
-                scratch.ids.extend(
-                    scratch
-                        .predicted
-                        .ids
-                        .iter()
-                        .zip(&scratch.predicted.weights)
-                        .filter_map(|(&id, &weight)| (weight > 0.).then_some(id)),
-                );
             });
             timings.stage(Phase::Cpu, "target LES enqueue", || {
-                paging.predict(*next, &scratch.ids)
+                paging.predict_weighted(*next, &scratch.predicted.ids, &scratch.predicted.weights)
             });
         }
         if e.trace.enabled() {

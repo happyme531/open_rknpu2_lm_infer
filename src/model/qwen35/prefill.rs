@@ -73,6 +73,9 @@ impl Qwen35 {
         let mut normalized = vec![0.; rows * h];
         let mut routed = vec![0.; rows * h];
         self.features.begin(rows);
+        if let Some(paging) = &self.weights.paging {
+            paging.begin_step();
+        }
         for (index, (layer, state)) in self
             .weights
             .layers
@@ -176,6 +179,9 @@ impl Qwen35 {
                 )?;
             }
             self.features.record(index, &hidden);
+        }
+        if let Some(paging) = &self.weights.paging {
+            paging.finish_step(rows);
         }
         self.features.commit(rows);
         self.flush_features(cancel)?;

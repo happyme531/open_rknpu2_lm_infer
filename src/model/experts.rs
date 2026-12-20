@@ -1,6 +1,7 @@
 //! Model-independent file storage and scheduling for packed expert weights.
 mod io;
 pub(crate) mod paged;
+pub(crate) mod prefetch;
 pub(crate) mod prepare;
 pub(crate) mod pruning;
 pub mod store;
@@ -40,6 +41,7 @@ pub struct Options {
     pub cache: Option<PathBuf>,
     pub cache_percent: f64,
     pub prefetch: bool,
+    pub adaptive_prefetch: bool,
     pub direct: bool,
     pub min_weight: f32,
 }
@@ -50,6 +52,7 @@ impl Default for Options {
             cache: None,
             cache_percent: DEFAULT_CACHE_PERCENT,
             prefetch: true,
+            adaptive_prefetch: true,
             direct: true,
             min_weight: 0.,
         }

@@ -152,6 +152,9 @@ impl Qwen35 {
     pub fn abort_verification(&mut self) -> Result<()> {
         let verified = self.round.take().is_some();
         self.features.abort();
+        if let Some(paging) = &self.weights.paging {
+            paging.clear_step_telemetry();
+        }
         let result = (|| -> Result<()> {
             if let Some(mtp) = &mut self.mtp {
                 mtp.abort()?;

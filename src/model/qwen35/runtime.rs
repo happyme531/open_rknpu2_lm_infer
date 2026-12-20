@@ -254,6 +254,11 @@ impl Qwen35 {
                 rows = inputs[count - 1].0.len();
             }
             rows = (rows - 1) % self.options.chunk + 1;
+            if tokens.len() > crate::model::experts::DECODE_BATCH_MAX_ROWS
+                && let Some(paging) = &self.weights.paging
+            {
+                paging.on_prefill(tokens.len());
+            }
             ensure!(
                 !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)),
                 "generation cancelled"
@@ -586,6 +591,12 @@ impl LanguageModel for Qwen35 {
     }
     fn speculation_adaptive(&self) -> crate::speculative::adaptive::AdaptiveSpecConfig {
         self.options.speculation.adaptive_config()
+    }
+    fn moe_step_telemetry(&self) -> Option<crate::speculative::adaptive::MoEStepTelemetry> {
+        self.weights
+            .paging
+            .as_ref()
+            .and_then(|p| p.last_step_telemetry())
     }
     fn draft_logits(&mut self, token: u32, cancel: &AtomicBool) -> Result<&[f32]> {
         ensure!(!cancel.load(Ordering::Relaxed), "generation cancelled");

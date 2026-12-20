@@ -172,6 +172,9 @@ impl Qwen35 {
             )?;
             self.phases.merge(other_timings);
         } else {
+            if let Some(paging) = &self.weights.paging {
+                paging.begin_step();
+            }
             for (i, (layer, state)) in self
                 .weights
                 .layers
@@ -197,6 +200,9 @@ impl Qwen35 {
                     i,
                     &self.work.hidden[..rows * self.weights.config.hidden_size],
                 );
+            }
+            if let Some(paging) = &self.weights.paging {
+                paging.finish_step(rows);
             }
         }
         if !verify {

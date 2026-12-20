@@ -157,6 +157,12 @@ pub struct ModelArgs {
     pub expert_min_weight: f32,
     #[arg(long, global = true)]
     pub no_expert_prefetch: bool,
+    #[arg(
+        long,
+        global = true,
+        help = "Disable residency- and utility-aware adaptive LES prefetch cap/depth"
+    )]
+    pub no_expert_adaptive_prefetch: bool,
     #[arg(long, global = true, help = "Allow the OS page cache for expert reads")]
     pub expert_buffered_io: bool,
     #[arg(
@@ -396,6 +402,7 @@ impl ModelArgs {
                 prefetch: !self.no_expert_prefetch,
                 direct: !self.expert_buffered_io,
                 min_weight: self.expert_min_weight,
+                adaptive_prefetch: !self.no_expert_adaptive_prefetch,
             },
             speculation,
         };
@@ -1216,9 +1223,18 @@ mod tests {
         assert_eq!(options.speculation.window(), 0);
         assert_eq!(options.speculation.p_min, 0.);
         assert!(options.speculation.adaptive);
-        let no_adapt = parse(&["infer", "-m", "model", "--no-spec-adaptive", "run"]);
+        assert!(options.experts.adaptive_prefetch);
+        let no_adapt = parse(&[
+            "infer",
+            "-m",
+            "model",
+            "--no-spec-adaptive",
+            "--no-expert-adaptive-prefetch",
+            "run",
+        ]);
         let no_adapt_opts = no_adapt.model.options().unwrap();
         assert!(!no_adapt_opts.speculation.adaptive);
+        assert!(!no_adapt_opts.experts.adaptive_prefetch);
         let disabled = parse(&[
             "infer",
             "-m",

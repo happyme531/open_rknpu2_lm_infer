@@ -189,6 +189,12 @@ impl Qwen35 {
                 }
             }
             ensure!(!cancel.load(Ordering::Relaxed), "generation cancelled");
+            let total = input.tokens.len() - start;
+            if total > crate::model::experts::DECODE_BATCH_MAX_ROWS
+                && let Some(paging) = &self.weights.paging
+            {
+                paging.on_prefill(total);
+            }
             self.sequences.single_mut().next_rope_position = input.next_position;
             self.output_head(rows)?;
             if let Some(progress) = progress.as_mut() {

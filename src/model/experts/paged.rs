@@ -3,19 +3,38 @@ use super::timeline::Timeline;
 use super::{
     DECODE_BATCH_MAX_ROWS,
     io::Reader,
+    prefetch::{AdaptivePrefetchConfig, AdaptivePrefetchController, AdaptivePrefetchSample},
     store::Store,
     window::{Window, tail_experts},
 };
 use crate::{
     model::ModelOptions,
     npu::{Backend, ImportBank, Moe},
+    speculative::adaptive::MoEStepTelemetry,
 };
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 
 pub(crate) const STAGING_SLOTS: usize = 32;
+
+#[derive(Default)]
+struct StepAccumulator {
+    active_layers: usize,
+    unique: u64,
+    cold: u64,
+    import_ms: f64,
+    start_predictions: u64,
+    start_predicted_demand: u64,
+    start_wait_ms: f64,
+}
 
 pub(crate) struct Paging {
     // Reader joins workers before the staging banks and their contexts drop.
@@ -27,6 +46,10 @@ pub(crate) struct Paging {
     slots: usize,
     experts: usize,
     cache_percent: f64,
+    top_k: RefCell<usize>,
+    adaptive: RefCell<AdaptivePrefetchController>,
+    step: RefCell<StepAccumulator>,
+    last_telemetry: RefCell<Option<MoEStepTelemetry>>,
     predictions: RefCell<Vec<Option<Vec<usize>>>>,
     prediction_counts: RefCell<(u64, u64)>,
     timeline: Timeline,
@@ -42,12 +65,22 @@ impl Paging {
     pub fn reset(&self) {
         self.reader.reset();
         self.predictions.borrow_mut().fill(None);
+        *self.step.borrow_mut() = StepAccumulator::default();
+        *self.last_telemetry.borrow_mut() = None;
+        self.adaptive.borrow_mut().reset();
     }
     pub fn new(options: &ModelOptions, store: Arc<Store>, slots: usize) -> Result<Self> {
         let g = store.geometry();
         let cold = Backend::new(options, COLD_DOMAIN)?.moe_slots(g.hidden, g.intermediate, 16)?;
         let (layers, experts) = (g.layers, g.experts);
         let timeline = Timeline::from_environment();
+        let adaptive = AdaptivePrefetchController::new(AdaptivePrefetchConfig {
+            enabled: options.experts.prefetch && options.experts.adaptive_prefetch,
+            pack_bytes_per_expert: store.record_bytes(),
+            top_k: 8,
+            initial_residency_pct: 100. * slots as f64 / experts as f64,
+            ..AdaptivePrefetchConfig::default()
+        });
         Ok(Self {
             reader: Reader::new(store.clone(), timeline.clone())?,
             staging: (0..layers).map(|_| RefCell::new(None)).collect(),
@@ -60,30 +93,148 @@ impl Paging {
             slots,
             experts,
             cache_percent: options.experts.cache_percent,
+            top_k: RefCell::new(8),
+            adaptive: RefCell::new(adaptive),
+            step: RefCell::new(StepAccumulator::default()),
+            last_telemetry: RefCell::new(None),
             predictions: RefCell::new(vec![None; layers]),
             prediction_counts: RefCell::new((0, 0)),
             timeline,
             workspace: RefCell::new(Workspace::default()),
         })
     }
+    pub fn set_top_k(&self, top_k: usize) {
+        let top_k = top_k.max(1);
+        *self.top_k.borrow_mut() = top_k;
+        self.adaptive.borrow_mut().set_top_k(top_k);
+    }
+    pub fn should_run_les(&self) -> bool {
+        if self.hot.is_none() {
+            return false;
+        }
+        let mut adaptive = self.adaptive.borrow_mut();
+        if adaptive.enabled() && adaptive.effective_depth() == 0 {
+            adaptive.record_skipped_les();
+            return false;
+        }
+        true
+    }
     pub fn predict(&self, layer: usize, ids: &[i32]) {
         let Some(hot) = &self.hot else { return };
-        self.timeline
-            .mark("LES prediction", || json!({"layer":layer,"experts":ids}));
         let mut seen = HashSet::new();
-        let ids: Vec<_> = ids
+        let all_predicted: Vec<_> = ids
             .iter()
             .map(|&id| id as usize)
             .filter(|&id| seen.insert(id))
             .collect();
-        self.predictions.borrow_mut()[layer] = Some(ids.clone());
+        self.predictions.borrow_mut()[layer] = Some(all_predicted.clone());
         let hot = hot.borrow();
-        let ids: Vec<_> = ids
+        let enqueued: Vec<_> = all_predicted
             .iter()
             .copied()
             .filter(|id| !hot[layer].contains(id))
             .collect();
-        self.reader.predict(layer, &ids);
+        self.timeline.mark(
+            "LES prediction",
+            || json!({"layer":layer,"experts":all_predicted,"enqueued":enqueued}),
+        );
+        self.reader.predict(layer, &enqueued);
+    }
+    pub fn predict_weighted(&self, layer: usize, ids: &[i32], weights: &[f32]) {
+        let Some(hot) = &self.hot else { return };
+        if !self.adaptive.borrow().enabled() {
+            let filtered: Vec<_> = ids
+                .iter()
+                .zip(weights)
+                .filter_map(|(&id, &weight)| (weight > 0.).then_some(id))
+                .collect();
+            self.predict(layer, &filtered);
+            return;
+        }
+        let mut aggregated: HashMap<usize, f32> = HashMap::new();
+        for (&id, &weight) in ids.iter().zip(weights) {
+            if weight > 0. {
+                *aggregated.entry(id as usize).or_insert(0.) += weight;
+            }
+        }
+        // Keep the full positive-weight prediction set for LRU protection and
+        // `les_correct/les_total` accounting; only bound the cold I/O queue.
+        let mut all_predicted: Vec<usize> = aggregated.keys().copied().collect();
+        all_predicted.sort_unstable();
+        self.predictions.borrow_mut()[layer] = Some(all_predicted.clone());
+        let hot = hot.borrow();
+        let mut candidates: Vec<(usize, f32)> = aggregated
+            .into_iter()
+            .filter(|(id, _)| !hot[layer].contains(id))
+            .collect();
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if let Some(cap) = self.adaptive.borrow().uncached_cap() {
+            candidates.truncate(cap);
+        }
+        let enqueued: Vec<usize> = candidates.into_iter().map(|(id, _)| id).collect();
+        self.timeline.mark(
+            "LES prediction",
+            || json!({"layer":layer,"experts":all_predicted,"enqueued":enqueued}),
+        );
+        self.reader.predict(layer, &enqueued);
+    }
+    pub fn on_prefill(&self, rows: usize) {
+        self.adaptive.borrow_mut().on_prefill(rows);
+    }
+    pub fn begin_step(&self) {
+        let io = self.reader.stats();
+        *self.step.borrow_mut() = StepAccumulator {
+            start_predictions: io.prediction_requests,
+            start_predicted_demand: io.predicted_demand,
+            start_wait_ms: io.wait_ms,
+            ..StepAccumulator::default()
+        };
+    }
+    pub fn finish_step(&self, rows: usize) {
+        if rows > DECODE_BATCH_MAX_ROWS {
+            *self.step.borrow_mut() = StepAccumulator::default();
+            self.adaptive.borrow_mut().on_prefill(rows);
+            *self.last_telemetry.borrow_mut() = None;
+            return;
+        }
+        let step = std::mem::take(&mut *self.step.borrow_mut());
+        if step.active_layers == 0 {
+            return;
+        }
+        let io = self.reader.stats();
+        let delta_pf_enqueued = io
+            .prediction_requests
+            .saturating_sub(step.start_predictions);
+        let delta_pf_hit = io
+            .predicted_demand
+            .saturating_sub(step.start_predicted_demand);
+        let delta_wait_ms = (io.wait_ms - step.start_wait_ms).max(0.0);
+        let delta_io_ms = delta_wait_ms + step.import_ms;
+        let residency_pct = 100.0 * self.slots as f64 / self.experts as f64;
+        self.adaptive
+            .borrow_mut()
+            .observe_decode_step(AdaptivePrefetchSample {
+                unique_experts: step.unique,
+                cold_experts: step.cold,
+                pf_enqueued: delta_pf_enqueued,
+                pf_hit: delta_pf_hit,
+                residency_pct,
+            });
+        *self.last_telemetry.borrow_mut() = Some(MoEStepTelemetry {
+            window_slots: self.slots,
+            total_experts: self.experts,
+            top_k: *self.top_k.borrow(),
+            delta_unique: step.unique,
+            delta_cold: step.cold,
+            delta_io_ms,
+        });
+    }
+    pub fn last_step_telemetry(&self) -> Option<MoEStepTelemetry> {
+        *self.last_telemetry.borrow()
+    }
+    pub fn clear_step_telemetry(&self) {
+        *self.step.borrow_mut() = StepAccumulator::default();
+        *self.last_telemetry.borrow_mut() = None;
     }
     pub fn stats(&self) -> Value {
         let (correct, total) = *self.prediction_counts.borrow();
@@ -103,7 +254,8 @@ impl Paging {
             "cold_bank_weight_bytes":self.cold.borrow().weight_bytes(),"io_workers":self.reader.worker_count(),
             "cache_percent":self.cache_percent,"slots_per_layer":self.slots,
             "effective_cache_percent":100. * self.slots as f64 / self.experts as f64,
-            "prefetch":self.hot.is_some(),"read_buffer_limit":32,"les_correct":correct,"les_total":total,
+            "prefetch":self.hot.is_some(),"adaptive_prefetch":self.adaptive.borrow().stats(),
+            "read_buffer_limit":32,"les_correct":correct,"les_total":total,
             "staged_imports":self.hot.is_some(),"staging_policy":"confirmed-demand",
             "import_workers":1,"staging_slots_per_bank":STAGING_SLOTS,
             "staging_banks":banks.len(),"staging_weight_bytes":staging_bytes})
@@ -539,6 +691,13 @@ impl Paged {
             stats.import_ms += import_ms;
             stats.compute_ms += compute_ms;
             stats.staged_promotions += staged_promotions;
+        }
+        {
+            let mut step = shared.step.borrow_mut();
+            step.active_layers += 1;
+            step.unique += demand.len() as u64;
+            step.cold += cold.len() as u64;
+            step.import_ms += import_ms;
         }
         shared.timeline.span(
             "routed",

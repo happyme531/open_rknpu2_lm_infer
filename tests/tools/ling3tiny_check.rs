@@ -105,6 +105,7 @@ fn main() -> Result<()> {
             prefetch: false,
             direct: false,
             min_weight: 0.,
+            ..Default::default()
         },
     })?;
     model.reserve(context)?;
