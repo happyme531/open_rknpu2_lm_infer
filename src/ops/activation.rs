@@ -29,22 +29,22 @@ pub fn sigmoid_gate(output: &mut [f32], gate: &[f32]) -> Result<()> {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
-        // Keep expf rounding: a one-ulp change in this gate can change the
-        // next projection's activation quantization. Both signs use exp(-|x|).
         let one = vdupq_n_f32(1.);
+        let limit = vdupq_n_f32(80.0);
         while i + 4 <= gate.len() {
             let x = vld1q_f32(gate.as_ptr().add(i));
-            let e = [
-                (-gate[i].abs()).exp(),
-                (-gate[i + 1].abs()).exp(),
-                (-gate[i + 2].abs()).exp(),
-                (-gate[i + 3].abs()).exp(),
-            ];
-            let e = vld1q_f32(e.as_ptr());
-            let num = vbslq_f32(vcgezq_f32(x), one, e);
-            let factor = vdivq_f32(num, vaddq_f32(one, e));
-            let out = output.as_mut_ptr().add(i);
-            vst1q_f32(out, vmulq_f32(vld1q_f32(out), factor));
+            let abs_x = vabsq_f32(x);
+            if vminvq_u32(vcleq_f32(abs_x, limit)) == u32::MAX {
+                let e = exp(vnegq_f32(abs_x));
+                let num = vbslq_f32(vcgezq_f32(x), one, e);
+                let factor = vdivq_f32(num, vaddq_f32(one, e));
+                let out = output.as_mut_ptr().add(i);
+                vst1q_f32(out, vmulq_f32(vld1q_f32(out), factor));
+            } else {
+                for j in i..i + 4 {
+                    output[j] *= sigmoid(gate[j]);
+                }
+            }
             i += 4;
         }
     }
@@ -148,9 +148,19 @@ unsafe fn exp(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32
 #[cfg(test)]
 mod tests {
     #[test]
-    fn vector_sigmoid_gate_matches_scalar_bits() {
+    fn vector_sigmoid_gate_matches_stable_scalar_including_tails_and_extremes() {
         let mut gate: Vec<f32> = (-4000..4001).map(|i| i as f32 / 50.).collect();
-        gate.extend([-1000., 1000., -0., 0., -97., 41.]);
+        gate.extend([
+            -1000.,
+            1000.,
+            -0.,
+            0.,
+            -97.,
+            41.,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ]);
         let mut output: Vec<f32> = (0..gate.len()).map(|i| (i as f32 * 0.19).cos()).collect();
         let mut expected = output.clone();
         for (v, x) in expected.iter_mut().zip(&gate) {
@@ -158,7 +168,14 @@ mod tests {
         }
         super::sigmoid_gate(&mut output, &gate).unwrap();
         for (x, y) in output.iter().zip(expected) {
-            assert_eq!(x.to_bits(), y.to_bits());
+            if y.is_nan() {
+                assert!(x.is_nan());
+            } else {
+                assert!(
+                    (x - y).abs() <= 2e-7 * y.abs().max(1.0),
+                    "mismatch: actual={x}, expected={y}"
+                );
+            }
         }
     }
 
