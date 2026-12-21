@@ -113,6 +113,27 @@ impl MRope {
         }
     }
 
+    /// One [sines | cosines] row can be shared by all Q and K heads.
+    #[cfg(feature = "backend-qwen35")]
+    pub(crate) fn angles(&self, position: [usize; 3], row: &mut [f32]) {
+        let (sines, cosines) = row.split_at_mut(self.rotary_dim / 2);
+        for (i, &freq) in self.inv_freq.iter().enumerate() {
+            (sines[i], cosines[i]) = (position[self.axis(i)] as f32 * freq).sin_cos();
+        }
+    }
+
+    #[cfg(feature = "backend-qwen35")]
+    pub(crate) fn rotate(&self, row: &mut [f32], angles: &[f32]) {
+        let half = self.rotary_dim / 2;
+        let (s, c) = angles.split_at(half);
+        for head in row.chunks_exact_mut(self.head_dim) {
+            let (a, b) = head[..self.rotary_dim].split_at_mut(half);
+            for i in 0..half {
+                (a[i], b[i]) = (a[i] * c[i] - b[i] * s[i], b[i] * c[i] + a[i] * s[i]);
+            }
+        }
+    }
+
     pub fn apply(&self, values: &mut [f32], heads: usize, positions: &[[usize; 3]]) -> Result<()> {
         ensure!(
             heads > 0

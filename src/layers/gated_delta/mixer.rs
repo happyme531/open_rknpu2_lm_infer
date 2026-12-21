@@ -217,30 +217,38 @@ impl MixerWorkspace {
             )?;
         } else {
             self.convolved.resize(input.rows * dim.conv_width(), 0.0);
-            conv.run_parallel_strided(
+            conv.convolve_strided(
                 pool,
                 input.qkv,
                 input.row_stride(dim.conv_width()),
                 &weights.conv,
                 &mut self.convolved,
             )?;
-            self.query.resize(input.rows * dim.key_width(), 0.0);
-            self.key.resize(self.query.len(), 0.0);
-            self.value.resize(input.rows * dim.value_width(), 0.0);
-            for (t, row) in self.convolved.chunks(dim.conv_width()).enumerate() {
-                self.query[t * dim.key_width()..(t + 1) * dim.key_width()]
-                    .copy_from_slice(&row[..dim.key_width()]);
-                self.key[t * dim.key_width()..(t + 1) * dim.key_width()]
-                    .copy_from_slice(&row[dim.key_width()..2 * dim.key_width()]);
-                self.value[t * dim.value_width()..(t + 1) * dim.value_width()]
-                    .copy_from_slice(&row[2 * dim.key_width()..]);
-            }
-            norm::l2_normalize(&mut self.query, dim.key_dim)?;
-            norm::l2_normalize(&mut self.key, dim.key_dim)?;
+            // Verification records the split K/V buffers for partial replay.
+            let (query, key, value) = if input.rows == 1 && initial_state.is_none() {
+                let (query, kv) = self.convolved.split_at_mut(dim.key_width());
+                let (key, value) = kv.split_at_mut(dim.key_width());
+                (query, key, value)
+            } else {
+                self.query.resize(input.rows * dim.key_width(), 0.0);
+                self.key.resize(self.query.len(), 0.0);
+                self.value.resize(input.rows * dim.value_width(), 0.0);
+                for (t, row) in self.convolved.chunks(dim.conv_width()).enumerate() {
+                    self.query[t * dim.key_width()..(t + 1) * dim.key_width()]
+                        .copy_from_slice(&row[..dim.key_width()]);
+                    self.key[t * dim.key_width()..(t + 1) * dim.key_width()]
+                        .copy_from_slice(&row[dim.key_width()..2 * dim.key_width()]);
+                    self.value[t * dim.value_width()..(t + 1) * dim.value_width()]
+                        .copy_from_slice(&row[2 * dim.key_width()..]);
+                }
+                (&mut self.query[..], &mut self.key[..], &mut self.value[..])
+            };
+            norm::l2_normalize(query, dim.key_dim)?;
+            norm::l2_normalize(key, dim.key_dim)?;
             let updates = Updates {
                 rows: input.rows,
-                key: &self.key,
-                value: &self.value,
+                key,
+                value,
                 log_decay: &self.log_decay,
                 beta: &self.beta,
             };
@@ -252,14 +260,13 @@ impl MixerWorkspace {
                     dim,
                     initial,
                     state,
-                    &self.query,
+                    query,
                     updates,
                     &mut self.core,
                 )?,
-                None => {
-                    self.recurrence
-                        .run(pool, dim, state, &self.query, updates, &mut self.core)?
-                }
+                None => self
+                    .recurrence
+                    .run(pool, dim, state, query, updates, &mut self.core)?,
             }
         }
         let start = Instant::now();

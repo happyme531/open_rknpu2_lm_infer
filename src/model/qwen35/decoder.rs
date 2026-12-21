@@ -72,7 +72,7 @@ pub(super) struct Buffers {
     pub(super) key: Vec<f32>,
     pub(super) value: Vec<f32>,
     gate: Vec<f32>,
-    pub(super) norm_temp: Vec<f32>,
+    angles: super::attention::Angles,
     pub(super) attended: Vec<f32>,
     pub(super) gate_up: Vec<f32>,
     pub(super) middle: Vec<f32>,
@@ -101,7 +101,7 @@ impl Buffers {
             key: zero(kv),
             value: zero(kv),
             gate: zero(q),
-            norm_temp: zero(q.max(kv)),
+            angles: super::attention::Angles::new(c, rows),
             attended: zero(
                 q.max(c.hidden_size)
                     .max(c.gdn.map_or(0, |g| g.value_width())),
@@ -123,7 +123,6 @@ impl Buffers {
             &self.key,
             &self.value,
             &self.gate,
-            &self.norm_temp,
             &self.attended,
             &self.gate_up,
             &self.middle,
@@ -132,6 +131,7 @@ impl Buffers {
         .iter()
         .map(|v| v.capacity() * 4)
         .sum::<usize>()
+            + self.angles.allocated_bytes()
             + self.recurrent.allocated_bytes()
             + self.moe.allocated_bytes()
     }
@@ -201,8 +201,10 @@ impl Layer {
         timings.context(position, rows, index, e.verify);
         let h = c.hidden_size;
         timings.stage(Phase::Cpu, "target input norm", || {
-            norm::rms_norm(
-                &w.hidden[..rows * h],
+            norm::rms_norm_parallel(
+                &cpu.pool,
+                &mut w.hidden[..rows * h],
+                None,
                 &self.input_norm,
                 c.epsilon,
                 c.zero_centered_norm,
@@ -226,9 +228,10 @@ impl Layer {
         })?;
         trace.save(position, index, "o", &w.projected[..rows * h])?;
         timings.stage(Phase::Cpu, "target residual norm", || {
-            cpu.add(&mut w.hidden[..rows * h], &w.projected[..rows * h]);
-            norm::rms_norm(
-                &w.hidden[..rows * h],
+            norm::rms_norm_parallel(
+                &cpu.pool,
+                &mut w.hidden[..rows * h],
+                Some(&w.projected[..rows * h]),
                 &self.post_norm,
                 c.epsilon,
                 c.zero_centered_norm,

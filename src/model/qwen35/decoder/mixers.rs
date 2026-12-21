@@ -2,10 +2,7 @@ use super::super::attention;
 use super::super::timings::{Phase, Timings};
 use super::{Buffers, Execution, LayerSeqState, MixerSpan, MixerWeights};
 use crate::model::projection::Projection;
-use crate::{
-    layers::gated_delta::Projected,
-    ops::{activation, norm},
-};
+use crate::{layers::gated_delta::Projected, ops::activation};
 use anyhow::Result;
 use rayon::prelude::*;
 use std::{ops::DerefMut, time::Instant};
@@ -91,10 +88,9 @@ impl MixerWeights {
                 vw
             }
             MixerWeights::Attention { norms } => {
-                let (q, kv, d) = (
+                let (q, kv) = (
                     c.num_attention_heads * c.head_dim,
                     c.num_key_value_heads * c.head_dim,
-                    c.head_dim,
                 );
                 let width = 2 * q + 2 * kv;
                 timings.stage(Phase::Linear, "target attention input projection", || {
@@ -105,51 +101,28 @@ impl MixerWeights {
                         &mut w.scatter,
                     )
                 })?;
-                timings.stage(Phase::Cpu, "target QKV norm rope", || -> Result<()> {
-                    for (t, row) in w.mixed[..rows * width].chunks(width).enumerate() {
-                        attention::split_query_gate(
-                            &row[..2 * q],
-                            d,
-                            &mut w.query[t * q..(t + 1) * q],
-                            &mut w.gate[t * q..(t + 1) * q],
-                        )?;
-                        w.key[t * kv..(t + 1) * kv].copy_from_slice(&row[2 * q..2 * q + kv]);
-                        w.value[t * kv..(t + 1) * kv].copy_from_slice(&row[2 * q + kv..]);
-                    }
-                    if let Some((q_norm, k_norm)) = norms {
-                        norm::rms_norm(
-                            &w.query[..rows * q],
-                            q_norm,
-                            c.epsilon,
-                            true,
-                            &mut w.norm_temp[..rows * q],
-                        )?;
-                        w.query[..rows * q].copy_from_slice(&w.norm_temp[..rows * q]);
-                        norm::rms_norm(
-                            &w.key[..rows * kv],
-                            k_norm,
-                            c.epsilon,
-                            true,
-                            &mut w.norm_temp[..rows * kv],
-                        )?;
-                        w.key[..rows * kv].copy_from_slice(&w.norm_temp[..rows * kv]);
-                    }
-                    Ok(())
-                })?;
                 for span in spans {
                     let LayerSeqState::Attention(cache) = &*span.state else {
                         unreachable!("GQA layer must have attention sequence state");
                     };
                     let query = span.rows.start * q..span.rows.end * q;
                     let kv = span.rows.start * kv..span.rows.end * kv;
-                    timings.stage(Phase::Cpu, "target QKV rope", || -> Result<()> {
-                        c.rope.apply(
-                            &mut w.query[query.clone()],
-                            c.num_attention_heads,
+                    timings.stage(Phase::Cpu, "target QKV norm rope", || -> Result<()> {
+                        attention::Qkv {
+                            query: &mut w.query[query.clone()],
+                            gate: &mut w.gate[query.clone()],
+                            key: &mut w.key[kv.clone()],
+                            value: &mut w.value[kv.clone()],
+                        }
+                        .prepare(
+                            &cpu.pool,
+                            c,
+                            norms.as_ref(),
+                            &w.mixed[span.rows.start * width..span.rows.end * width],
+                            &mut w.angles,
+                            span.rows.clone(),
                             span.rope,
                         )?;
-                        c.rope
-                            .apply(&mut w.key[kv.clone()], c.num_key_value_heads, span.rope)?;
                         trace.save(span.position, index, "query", &w.query[query.clone()])?;
                         trace.save(span.position, index, "key", &w.key[kv.clone()])?;
                         trace.save(span.position, index, "value", &w.value[kv.clone()])?;

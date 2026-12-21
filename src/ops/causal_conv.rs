@@ -109,6 +109,20 @@ impl ConvState {
         weights: &[f32],
         output: &mut [f32],
     ) -> Result<()> {
+        self.convolve_strided(pool, input, stride, weights, output)?;
+        self.append_strided(input, stride, output.len() / self.channels);
+        Ok(())
+    }
+
+    /// Compute without advancing history. GDN commits only after recurrence succeeds.
+    pub(crate) fn convolve_strided(
+        &self,
+        pool: &ThreadPool,
+        input: &[f32],
+        stride: usize,
+        weights: &[f32],
+        output: &mut [f32],
+    ) -> Result<()> {
         let rows = output.len() / self.channels;
         ensure!(
             output.len().is_multiple_of(self.channels)
@@ -132,7 +146,6 @@ impl ConvState {
                     .for_each(|(t, out)| kernel::row(self, input, stride, weights, t, out));
             });
         }
-        self.append_strided(input, stride, rows);
         Ok(())
     }
 
@@ -156,7 +169,7 @@ impl ConvState {
         Ok(())
     }
 
-    fn append_strided(&mut self, input: &[f32], stride: usize, rows: usize) {
+    pub(crate) fn append_strided(&mut self, input: &[f32], stride: usize, rows: usize) {
         if self.kernel == 1 || rows == 0 {
             return;
         }

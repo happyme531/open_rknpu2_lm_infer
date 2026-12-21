@@ -141,13 +141,6 @@ impl Predictor {
             rows,
             &mut self.work.scatter,
         )?;
-        for (r, row) in self.work.mixed[..rows * 2 * kv]
-            .chunks_exact(2 * kv)
-            .enumerate()
-        {
-            self.work.key[r * kv..(r + 1) * kv].copy_from_slice(&row[..kv]);
-            self.work.value[r * kv..(r + 1) * kv].copy_from_slice(&row[kv..]);
-        }
         if let (
             MixerWeights::Attention {
                 norms: Some((_, k_norm)),
@@ -155,14 +148,19 @@ impl Predictor {
             LayerSeqState::Attention(cache),
         ) = (&self.layer.mixer, &self.seq)
         {
-            norm::rms_norm(
-                &self.work.key[..rows * kv],
-                k_norm,
-                c.epsilon,
-                true,
-                &mut self.work.norm_temp[..rows * kv],
-            )?;
-            self.work.key[..rows * kv].copy_from_slice(&self.work.norm_temp[..rows * kv]);
+            for (r, row) in self.work.mixed[..rows * 2 * kv]
+                .chunks_exact(2 * kv)
+                .enumerate()
+            {
+                norm::rms_norm(
+                    &row[..kv],
+                    k_norm,
+                    c.epsilon,
+                    true,
+                    &mut self.work.key[r * kv..(r + 1) * kv],
+                )?;
+                self.work.value[r * kv..(r + 1) * kv].copy_from_slice(&row[kv..]);
+            }
             c.rope.apply(
                 &mut self.work.key[..rows * kv],
                 c.num_key_value_heads,

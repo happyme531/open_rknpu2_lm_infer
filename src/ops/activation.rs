@@ -25,7 +25,30 @@ pub fn softplus(x: f32) -> f32 {
 
 pub fn sigmoid_gate(output: &mut [f32], gate: &[f32]) -> Result<()> {
     ensure!(output.len() == gate.len(), "sigmoid gate shape mismatch");
-    for (out, gate) in output.iter_mut().zip(gate) {
+    let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        // Keep expf rounding: a one-ulp change in this gate can change the
+        // next projection's activation quantization. Both signs use exp(-|x|).
+        let one = vdupq_n_f32(1.);
+        while i + 4 <= gate.len() {
+            let x = vld1q_f32(gate.as_ptr().add(i));
+            let e = [
+                (-gate[i].abs()).exp(),
+                (-gate[i + 1].abs()).exp(),
+                (-gate[i + 2].abs()).exp(),
+                (-gate[i + 3].abs()).exp(),
+            ];
+            let e = vld1q_f32(e.as_ptr());
+            let num = vbslq_f32(vcgezq_f32(x), one, e);
+            let factor = vdivq_f32(num, vaddq_f32(one, e));
+            let out = output.as_mut_ptr().add(i);
+            vst1q_f32(out, vmulq_f32(vld1q_f32(out), factor));
+            i += 4;
+        }
+    }
+    for (out, gate) in output[i..].iter_mut().zip(&gate[i..]) {
         *out *= sigmoid(*gate);
     }
     Ok(())
@@ -124,6 +147,21 @@ unsafe fn exp(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vector_sigmoid_gate_matches_scalar_bits() {
+        let mut gate: Vec<f32> = (-4000..4001).map(|i| i as f32 / 50.).collect();
+        gate.extend([-1000., 1000., -0., 0., -97., 41.]);
+        let mut output: Vec<f32> = (0..gate.len()).map(|i| (i as f32 * 0.19).cos()).collect();
+        let mut expected = output.clone();
+        for (v, x) in expected.iter_mut().zip(&gate) {
+            *v *= super::sigmoid(*x);
+        }
+        super::sigmoid_gate(&mut output, &gate).unwrap();
+        for (x, y) in output.iter().zip(expected) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
     #[test]
     fn vector_silu_matches_stable_scalar_including_tails_and_extremes() {
         let mut values: Vec<f32> = (-4000..4001).map(|i| i as f32 / 50.0).collect();

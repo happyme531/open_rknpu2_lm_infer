@@ -224,7 +224,6 @@ impl LayerState {
         &self,
         weights: &MixerWeights,
         input: Projected<'a>,
-        scratch: &mut Scratch,
     ) -> Result<ValidatedProjected<'a>> {
         ensure!(
             weights.dim == self.dim && weights.kernel == self.kernel,
@@ -235,21 +234,17 @@ impl LayerState {
             self.position.checked_add(input.rows).is_some(),
             "GDN position overflow"
         );
-        match scratch.conv.as_mut() {
-            Some(conv) => conv.clone_from(&self.conv),
-            None => scratch.conv = Some(self.conv.clone()),
-        }
         Ok(checked)
     }
 
     fn compute<'a>(
-        &self,
+        &mut self,
         pool: &ThreadPool,
         weights: &MixerWeights,
         input: Projected<'_>,
         scratch: &'a mut Scratch,
     ) -> Result<&'a [f32]> {
-        let checked = self.prepare(weights, input, scratch)?;
+        let checked = self.prepare(weights, input)?;
         scratch.state.resize(self.state.len(), 0.0);
         scratch.mixer.run(
             pool,
@@ -257,7 +252,7 @@ impl LayerState {
             checked,
             Some(&self.state),
             &mut scratch.state,
-            scratch.conv.as_mut().unwrap(),
+            &mut self.conv,
             None,
             None,
         )?;
@@ -302,28 +297,44 @@ impl LayerState {
             "GDN verification transaction is active"
         );
         let start = Instant::now();
-        let checked = self.prepare(weights, input, scratch)?;
-        scratch.prepare_ms += start.elapsed().as_secs_f64() * 1000.;
+        let checked = self.prepare(weights, input)?;
         let npu = scratch.prefill.as_mut().filter(|_| {
             input.rows > crate::npu::GatedDelta::CPU_MAX_ROWS
                 && crate::npu::GatedDelta::supports(self.dim, self.kernel)
         });
         let used_npu = npu.is_some();
+        // Only the NPU prefill kernel mutates history while computing.
+        let conv = if used_npu {
+            match scratch.conv.as_mut() {
+                Some(conv) => conv.clone_from(&self.conv),
+                None => scratch.conv = Some(self.conv.clone()),
+            }
+            scratch.conv.as_mut().unwrap()
+        } else {
+            &mut self.conv
+        };
+        scratch.prepare_ms += start.elapsed().as_secs_f64() * 1000.;
         scratch.mixer.run(
             pool,
             weights,
             checked,
             None,
             &mut self.state,
-            scratch.conv.as_mut().unwrap(),
+            conv,
             npu,
             output,
         )?;
-        if !used_npu {
+        if used_npu {
+            std::mem::swap(&mut self.conv, scratch.conv.as_mut().unwrap());
+        } else {
+            self.conv.append_strided(
+                input.qkv,
+                input.row_stride(self.dim.conv_width()),
+                input.rows,
+            );
             scratch.cpu_calls += 1;
             scratch.cpu_tokens += input.rows;
         }
-        std::mem::swap(&mut self.conv, scratch.conv.as_mut().unwrap());
         self.position += input.rows;
         Ok(())
     }
