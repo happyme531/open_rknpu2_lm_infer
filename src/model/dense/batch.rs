@@ -231,36 +231,48 @@ impl LayerPass<'_> {
         b.trace(self.trace, index, "post", &b.normalized[..rows * h])?;
         start = Instant::now();
         if !self.trace.enabled()
-            && layer.gate_up.run_swiglu(
+            && layer.gate_up.run_ffn(
+                &layer.down,
                 &b.normalized[..rows * h],
                 &mut b.middle[..rows * g.f],
+                &mut b.projected[..rows * h],
                 rows,
             )?
         {
             timings.linear += elapsed(start);
         } else {
-            layer.gate_up.run(
-                &b.normalized[..rows * h],
-                &mut b.gate_up[..rows * 2 * g.f],
-                rows,
-                &mut b.scatter,
-            )?;
-            timings.linear += elapsed(start);
-            b.trace(self.trace, index, "gate_up", &b.gate_up[..rows * 2 * g.f])?;
+            if !self.trace.enabled()
+                && layer.gate_up.run_swiglu(
+                    &b.normalized[..rows * h],
+                    &mut b.middle[..rows * g.f],
+                    rows,
+                )?
+            {
+                timings.linear += elapsed(start);
+            } else {
+                layer.gate_up.run(
+                    &b.normalized[..rows * h],
+                    &mut b.gate_up[..rows * 2 * g.f],
+                    rows,
+                    &mut b.scatter,
+                )?;
+                timings.linear += elapsed(start);
+                b.trace(self.trace, index, "gate_up", &b.gate_up[..rows * 2 * g.f])?;
+                start = Instant::now();
+                self.cpu.swiglu(
+                    &b.gate_up[..rows * 2 * g.f],
+                    &mut b.middle[..rows * g.f],
+                    g.f,
+                );
+                timings.cpu += elapsed(start);
+            }
+            b.trace(self.trace, index, "middle", &b.middle[..rows * g.f])?;
             start = Instant::now();
-            self.cpu.swiglu(
-                &b.gate_up[..rows * 2 * g.f],
-                &mut b.middle[..rows * g.f],
-                g.f,
-            );
-            timings.cpu += elapsed(start);
+            layer
+                .down
+                .run(&b.middle[..rows * g.f], &mut b.projected[..rows * h], rows)?;
+            timings.linear += elapsed(start);
         }
-        b.trace(self.trace, index, "middle", &b.middle[..rows * g.f])?;
-        start = Instant::now();
-        layer
-            .down
-            .run(&b.middle[..rows * g.f], &mut b.projected[..rows * h], rows)?;
-        timings.linear += elapsed(start);
         b.trace(self.trace, index, "down", &b.projected[..rows * h])?;
         start = Instant::now();
         self.cpu

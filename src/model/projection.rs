@@ -338,6 +338,21 @@ impl Projection {
         Ok(())
     }
 
+    #[allow(dead_code, reason = "Used by dense and Qwen3.5 models.")]
+    pub(crate) fn run_ffn(
+        &self,
+        down: &crate::npu::Linear,
+        input: &[f32],
+        middle: &mut [f32],
+        output: &mut [f32],
+        rows: usize,
+    ) -> Result<bool> {
+        let [(Linear::Quantized(gate), _)] = self.parts.as_slice() else {
+            return Ok(false);
+        };
+        gate.run_ffn(down, input, middle, output, rows)
+    }
+
     pub(crate) fn run_swiglu(
         &self,
         input: &[f32],

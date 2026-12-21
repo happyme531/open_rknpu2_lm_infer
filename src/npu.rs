@@ -1569,6 +1569,63 @@ impl Linear {
         self.run_npu(input, output, rows, true)?;
         Ok(true)
     }
+
+    #[allow(dead_code, reason = "Used by dense and Qwen3.5 models.")]
+    pub(crate) fn run_ffn(
+        &self,
+        down: &Self,
+        input: &[f32],
+        middle: &mut [f32],
+        output: &mut [f32],
+        rows: usize,
+    ) -> Result<bool> {
+        let (Some(gate_weights), Some(down_weights)) = (&self.w4, &down.w4) else {
+            return Ok(false);
+        };
+        // Padded calls need a larger middle buffer. Keep the ordinary two
+        // calls for tails so each can use the backend's existing padding.
+        if !Arc::ptr_eq(&self.owner.0, &down.owner.0)
+            || !self.n().is_multiple_of(64)
+            || bucket(rows)? != rows
+        {
+            return Ok(false);
+        }
+        ensure!(
+            self.n() == 2 * down.k()
+                && input.len() >= rows * self.k()
+                && middle.len() >= rows * down.k()
+                && output.len() >= rows * down.n(),
+            "W4 FFN shape mismatch"
+        );
+        let owner = self.owner.execution();
+        let mut backend = owner.0.lock().unwrap();
+        // Both workspace handles stay alive under the same execution-lane lock.
+        let gate_work = backend.with_swiglu_work(self.key, rows, |w| {
+            Ok(w.w4_swiglu.as_ref().or(w.w4.as_ref()).unwrap().raw)
+        })?;
+        let down_work = backend.with_work(down.key, rows, |w| Ok(w.w4.as_ref().unwrap().raw))?;
+        check(
+            unsafe {
+                rk_npu_w4a8_run_ffn_f32(
+                    gate_work,
+                    gate_weights.raw,
+                    down_work,
+                    down_weights.raw,
+                    input.as_ptr(),
+                    middle.as_mut_ptr(),
+                    output.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "W4 FFN run",
+        )?;
+        for key in [self.key, down.key] {
+            if backend.fallbacks.contains(&(key, rows)) {
+                backend.fallback_calls += 1;
+            }
+        }
+        Ok(true)
+    }
     fn run_npu(&self, input: &[f32], output: &mut [f32], rows: usize, swiglu: bool) -> Result<()> {
         let m = bucket(rows)?;
         let width = if swiglu { self.n() / 2 } else { self.n() };
@@ -1866,6 +1923,52 @@ mod tests {
                 RK_NPU_ERR_PARAM
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires exclusive RK3588 NPU access"]
+    fn w4_ffn_reuses_exact_swiglu_scale() -> Result<()> {
+        let _lock = crate::validation::BoardLock::acquire()?;
+        let cache = tempfile::tempdir()?;
+        let options = options(cache.path())?;
+        let backend = Backend::new(&options, 15)?;
+        let matrix = |bits, n| QuantMatrix {
+            bits,
+            k: 256,
+            n,
+            codes: (0..256 * n)
+                .map(|i| ((i * 7 + i / n * 5) % 15) as i8 - 7)
+                .collect(),
+            scales: (0..n).map(|i| 0.002 + (i % 13) as f32 * 0.0001).collect(),
+        };
+        let gate = backend.load(matrix(4, 512), None)?;
+        let down = backend.load(matrix(4, 256), None)?;
+        let w8 = backend.load(matrix(8, 256), None)?;
+        let input: Vec<_> = (0..64 * 256)
+            .map(|i| {
+                if i < 256 {
+                    0.
+                } else {
+                    (i % 113) as f32 / 56. - 1.
+                }
+            })
+            .collect();
+        for rows in [1, 3, 8, 64] {
+            let mut middle = vec![0.; rows * 256];
+            let mut out = middle.clone();
+            assert!(!gate.run_ffn(&w8, &input, &mut middle, &mut out, rows)?);
+            let fused = gate.run_ffn(&down, &input, &mut middle, &mut out, rows)?;
+            assert_eq!(fused, rows != 3);
+            if fused {
+                let mut reference = vec![0.; rows * 256];
+                assert!(gate.run_swiglu(&input, &mut reference, rows)?);
+                assert_eq!(middle, reference);
+                let mut expected = vec![0.; rows * 256];
+                down.run(&reference, &mut expected, rows)?;
+                assert_eq!(out, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]

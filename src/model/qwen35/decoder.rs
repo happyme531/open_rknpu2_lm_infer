@@ -266,31 +266,48 @@ impl Layer {
             }
             FeedForward::Dense { gate_up, down } => {
                 let f = c.intermediate_size;
-                let fused = !trace.enabled()
-                    && timings.measure(Phase::Linear, || {
-                        gate_up.run_swiglu(
+                let complete = if !trace.enabled()
+                    && let Linear::Quantized(linear) = down
+                {
+                    timings.measure(Phase::Linear, || {
+                        gate_up.run_ffn(
+                            linear,
                             &w.normalized[..rows * h],
                             &mut w.middle[..rows * f],
+                            &mut w.projected[..rows * h],
                             rows,
                         )
-                    })?;
-                if !fused {
+                    })?
+                } else {
+                    false
+                };
+                if !complete {
+                    let fused = !trace.enabled()
+                        && timings.measure(Phase::Linear, || {
+                            gate_up.run_swiglu(
+                                &w.normalized[..rows * h],
+                                &mut w.middle[..rows * f],
+                                rows,
+                            )
+                        })?;
+                    if !fused {
+                        timings.measure(Phase::Linear, || {
+                            gate_up.run(
+                                &w.normalized[..rows * h],
+                                &mut w.gate_up[..rows * 2 * f],
+                                rows,
+                                &mut w.scatter,
+                            )
+                        })?;
+                        timings.measure(Phase::Cpu, || {
+                            cpu.swiglu(&w.gate_up[..rows * 2 * f], &mut w.middle[..rows * f], f)
+                        });
+                    }
+                    trace.save(position, index, "middle", &w.middle[..rows * f])?;
                     timings.measure(Phase::Linear, || {
-                        gate_up.run(
-                            &w.normalized[..rows * h],
-                            &mut w.gate_up[..rows * 2 * f],
-                            rows,
-                            &mut w.scatter,
-                        )
+                        down.run(&w.middle[..rows * f], &mut w.projected[..rows * h], rows)
                     })?;
-                    timings.measure(Phase::Cpu, || {
-                        cpu.swiglu(&w.gate_up[..rows * 2 * f], &mut w.middle[..rows * f], f)
-                    });
                 }
-                trace.save(position, index, "middle", &w.middle[..rows * f])?;
-                timings.measure(Phase::Linear, || {
-                    down.run(&w.middle[..rows * f], &mut w.projected[..rows * h], rows)
-                })?;
 
                 timings.measure(Phase::Cpu, || {
                     cpu.add(&mut w.hidden[..rows * h], &w.projected[..rows * h])
