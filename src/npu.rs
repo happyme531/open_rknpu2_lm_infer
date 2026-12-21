@@ -1142,25 +1142,20 @@ impl BackendInner {
         if let Some(&tile) = self.w8_partitions.get(&(k, n)) {
             return Ok(tile);
         }
-        let waves = k.div_ceil(4096);
-        let balanced = |count: usize| k.div_ceil(count).div_ceil(32).saturating_mul(32).min(k);
         let prefill_rows = bucket(self.options.chunk)?;
-        let permitted = |tile: usize| unsafe {
-            rk_npu_matmul_k_partition_query(prefill_rows as i32, k as i32, tile as i32) == 0
-        };
-        let mut kt = k.min(4096);
-        if !permitted(kt) {
-            kt = k.min(2048);
-        }
+        let mut partitions = rk_npu_matmul_k_partitions::default();
+        check(
+            unsafe {
+                rk_npu_matmul_shared_k_partitions(prefill_rows as i32, k as i32, &mut partitions)
+            },
+            "select W8 K partitions",
+        )?;
+        let tiles = &partitions.tiles[..partitions.count as usize];
+        let mut kt = tiles[0] as usize;
         if self.options.tune {
-            let mut tiles = vec![k.min(4096), balanced(waves), k.min(2048)];
-            if waves > 1 {
-                tiles.push(balanced(waves + 1));
-            }
-            tiles.sort_unstable();
-            tiles.dedup();
             let mut candidates = Vec::with_capacity(tiles.len());
-            for tile in tiles.into_iter().filter(|&tile| permitted(tile)) {
+            for &tile in tiles {
+                let tile = tile as usize;
                 let decode = self.w8_strategy((8, k, n, tile), 1)?;
                 if decode.total_us > 0.0 {
                     candidates.push((tile, 64.0 * decode.total_us));
@@ -1186,10 +1181,6 @@ impl BackendInner {
                 }
             }
         }
-        ensure!(
-            permitted(kt),
-            "no legal W8 K partition for K={k}, M={prefill_rows}"
-        );
         self.w8_partitions.insert((k, n), kt);
         Ok(kt)
     }
@@ -1828,9 +1819,33 @@ mod tests {
 
     #[test]
     fn w8_partition_policy_is_owned_by_the_operator() {
+        for (k, required) in [
+            (3840, &[2048, 3840][..]),
+            (7936, &[4096, 7936][..]),
+            (9728, &[4096, 4864, 9728][..]),
+            (11008, &[4096, 5504][..]),
+        ] {
+            let mut parts = rk_npu_matmul_k_partitions::default();
+            assert_eq!(
+                unsafe { rk_npu_matmul_shared_k_partitions(128, k, &mut parts) },
+                0
+            );
+            let tiles = &parts.tiles[..parts.count as usize];
+            assert!(required.iter().all(|tile| tiles.contains(tile)));
+            for &tile in tiles {
+                for m in [1, 128] {
+                    assert_eq!(unsafe { rk_npu_matmul_k_partition_query(m, k, tile) }, 0);
+                }
+            }
+        }
         for (rows, k, tile) in [
             (1, 8192, 2752),
             (4, 8192, 2752),
+            (64, 8192, 2752),
+            (64, 8192, 8192),
+            (128, 9728, 9728),
+            (64, 3840, 3840),
+            (128, 7936, 4096),
             (64, 8192, 2048),
             (64, 8192, 3072),
             (64, 8192, 4096),
@@ -1841,9 +1856,7 @@ mod tests {
             assert_eq!(unsafe { rk_npu_matmul_k_partition_query(rows, k, tile) }, 0);
         }
         for (rows, k, tile) in [
-            (64, 8192, 2752),
-            (5, 8192, 2752),
-            (64, 3840, 3840),
+            (64, 11008, 11008),
             (64, 3840, 4096),
             (0, 8192, 4096),
             (64, 8192, 0),
