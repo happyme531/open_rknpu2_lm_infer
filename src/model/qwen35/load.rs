@@ -191,7 +191,7 @@ pub(super) fn load(
         let f = config.intermediate_size;
         let q = config.num_attention_heads * config.head_dim;
         let kv = config.num_key_value_heads * config.head_dim;
-        let (inputs, out, out_k) = match kind {
+        let (mut inputs, out, out_k) = match kind {
             LayerType::LinearAttention => {
                 let gdn = config.gdn.expect("recurrent mixer dimensions");
                 (
@@ -214,6 +214,17 @@ pub(super) fn load(
                 format!("{p}.self_attn.o_proj"),
                 q,
             ),
+        };
+        let gates = if *kind == LayerType::LinearAttention {
+            let gates = cpu
+                .pool
+                .install(|| super::gates::Gates::load(&loader, &inputs, h))?;
+            if gates.is_some() {
+                inputs.truncate(2);
+            }
+            gates.map(Box::new)
+        } else {
+            None
         };
         let gu = vec![
             (format!("{p}.mlp.gate_proj"), f),
@@ -331,7 +342,7 @@ pub(super) fn load(
                         verify,
                     )?)));
                 }
-                DecoderMixer::Recurrent(weights)
+                DecoderMixer::Recurrent(weights, gates)
             }
             LayerType::FullAttention => {
                 // Reserve all large KV ranges before loading any projection

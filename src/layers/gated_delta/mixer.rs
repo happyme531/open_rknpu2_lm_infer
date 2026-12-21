@@ -71,6 +71,7 @@ pub struct Projected<'a> {
     pub a: &'a [f32],
     pub b: &'a [f32],
     stride: usize,
+    gate_stride: usize,
 }
 
 /// The layer checked projection shapes before touching canonical state.
@@ -85,6 +86,7 @@ impl<'a> Projected<'a> {
             a,
             b,
             stride: 0,
+            gate_stride: 0,
         }
     }
 
@@ -104,6 +106,34 @@ impl<'a> Projected<'a> {
             a: span(cw + vw, hv),
             b: span(cw + vw + hv, hv),
             stride,
+            gate_stride: stride,
+        })
+    }
+
+    /// QKV/Z and a/b each occupy a separate token-major projection.
+    pub fn from_split(
+        dim: GdnDimensions,
+        rows: usize,
+        qkvz: &'a [f32],
+        ab: &'a [f32],
+    ) -> Result<Self> {
+        let (cw, vw, hv) = (dim.conv_width(), dim.value_width(), dim.value_heads());
+        let stride = cw + vw;
+        let gate_stride = 2 * hv;
+        ensure!(
+            rows > 0
+                && rows.checked_mul(stride) == Some(qkvz.len())
+                && rows.checked_mul(gate_stride) == Some(ab.len()),
+            "GDN split projection shape mismatch"
+        );
+        Ok(Self {
+            rows,
+            qkv: &qkvz[..qkvz.len() - vw],
+            z: &qkvz[cw..],
+            a: &ab[..ab.len() - hv],
+            b: &ab[hv..],
+            stride,
+            gate_stride,
         })
     }
 
@@ -112,17 +142,20 @@ impl<'a> Projected<'a> {
     }
 
     pub(super) fn validate(self, dim: GdnDimensions) -> Result<ValidatedProjected<'a>> {
-        let span = |width| {
+        let span = |width, stride| {
             self.rows
                 .checked_sub(1)
-                .and_then(|n| n.checked_mul(self.row_stride(width)))
+                .and_then(|n| n.checked_mul(stride))
                 .and_then(|n| n.checked_add(width))
         };
         ensure!(
             self.rows > 0
-                && span(dim.conv_width()) == Some(self.qkv.len())
-                && span(dim.value_width()) == Some(self.z.len())
-                && span(dim.value_heads) == Some(self.a.len())
+                && span(dim.conv_width(), self.row_stride(dim.conv_width()))
+                    == Some(self.qkv.len())
+                && span(dim.value_width(), self.row_stride(dim.value_width()))
+                    == Some(self.z.len())
+                && span(dim.value_heads, self.gate_stride.max(dim.value_heads))
+                    == Some(self.a.len())
                 && self.a.len() == self.b.len(),
             "GDN projected input shape mismatch"
         );
@@ -197,7 +230,7 @@ impl MixerWorkspace {
         let start = Instant::now();
         for i in 0..self.log_decay.len() {
             let h = i % dim.value_heads;
-            let source = (i / dim.value_heads) * input.row_stride(dim.value_heads) + h;
+            let source = (i / dim.value_heads) * input.gate_stride.max(dim.value_heads) + h;
             self.log_decay[i] = -weights.decay_scale[h]
                 * activation::softplus(input.a[source] + weights.dt_bias[h]);
             self.beta[i] = activation::sigmoid(input.b[source]);

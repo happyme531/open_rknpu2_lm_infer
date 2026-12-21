@@ -40,7 +40,7 @@ pub(super) struct Execution<'a> {
 }
 
 pub(super) enum MixerWeights {
-    Recurrent(GdnWeights),
+    Recurrent(GdnWeights, Option<Box<super::gates::Gates>>),
     Attention { norms: Option<(Vec<f32>, Vec<f32>)> },
 }
 

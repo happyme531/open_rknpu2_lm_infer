@@ -6,6 +6,7 @@ pub mod config;
 mod decoder;
 mod execution;
 mod features;
+mod gates;
 mod head;
 mod load;
 mod minicpm5;

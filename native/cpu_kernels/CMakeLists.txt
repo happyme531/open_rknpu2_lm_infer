@@ -15,7 +15,8 @@ target_include_directories(rknpu2_cpu_kernels PRIVATE "${RK_NPU_MATMUL_ROOT}/src
 target_compile_features(rknpu2_cpu_kernels PRIVATE cxx_std_17)
 target_compile_options(rknpu2_cpu_kernels PRIVATE -Wall -Wextra -Werror)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    # RK3588 big cores. Scheduling only: no extra ISA requirements or fast-math.
+    target_sources(rknpu2_cpu_kernels PRIVATE gdn_gates.cpp)
+    set_source_files_properties(gdn_gates.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod")
     target_compile_options(rknpu2_cpu_kernels PRIVATE -mtune=cortex-a76)
 endif()
 target_link_libraries(rknpu2_cpu_kernels PRIVATE OpenMP::OpenMP_CXX)

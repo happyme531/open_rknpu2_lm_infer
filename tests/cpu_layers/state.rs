@@ -304,6 +304,7 @@ fn merged_projection_and_caller_output_match_contiguous_state_and_replay() {
         let mut b = LayerState::new(dim, kernel, 8).unwrap();
         let mut sa = Scratch::default();
         let mut sb = Scratch::default();
+        let mut c = LayerState::new(dim, kernel, 8).unwrap();
         for rows in [1, 2, 3, 7, 13, 32, 128] {
             let input = Inputs::new(dim, rows, rows + 19);
             let mut merged = Vec::new();
@@ -317,6 +318,15 @@ fn merged_projection_and_caller_output_match_contiguous_state_and_replay() {
                 merged.extend_from_slice(&input.a[t * vh..(t + 1) * vh]);
                 merged.extend_from_slice(&input.b[t * vh..(t + 1) * vh]);
             }
+            let width = dim.conv_width() + dim.value_width();
+            let mut qkvz = Vec::new();
+            let mut gates = Vec::new();
+            for row in merged.chunks(width + 2 * vh) {
+                qkvz.extend_from_slice(&row[..width]);
+                gates.extend_from_slice(&row[width..]);
+            }
+            let split = Projected::from_split(dim, rows, &qkvz, &gates).unwrap();
+            assert!(Projected::from_split(dim, rows, &qkvz, &gates[1..]).is_err());
             let view = Projected::from_merged(dim, rows, &merged).unwrap();
             let expected = a
                 .forward(&pool, &weight, input.view(0, rows), &mut sa)
@@ -329,6 +339,11 @@ fn merged_projection_and_caller_output_match_contiguous_state_and_replay() {
             assert_eq!(a.canonical(), b.canonical());
             assert_eq!(a.convolution(), b.convolution());
             assert_eq!(a.position(), b.position());
+            c.forward_into(&pool, &weight, split, &mut sb, &mut actual)
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(a.canonical(), c.canonical());
+            assert_eq!(a.convolution(), c.convolution());
             if rows <= 7 {
                 let expected = a
                     .verify(&pool, &weight, input.view(0, rows), &mut sa)
@@ -336,8 +351,13 @@ fn merged_projection_and_caller_output_match_contiguous_state_and_replay() {
                     .to_vec();
                 let actual = b.verify(&pool, &weight, view, &mut sb).unwrap();
                 assert_eq!(actual, expected);
-                a.finish_round(&pool, rows).unwrap();
-                b.finish_round(&pool, rows).unwrap();
+                assert_eq!(c.verify(&pool, &weight, split, &mut sb).unwrap(), expected);
+                let accepted = rows.div_ceil(2);
+                a.finish_round(&pool, accepted).unwrap();
+                b.finish_round(&pool, accepted).unwrap();
+                c.finish_round(&pool, accepted).unwrap();
+                assert_eq!(a.canonical(), c.canonical());
+                assert_eq!(a.convolution(), c.convolution());
                 assert_eq!(a.canonical(), b.canonical());
                 assert_eq!(a.convolution(), b.convolution());
             }

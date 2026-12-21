@@ -86,6 +86,13 @@ impl Qwen35 {
             .extend(fields.as_object().unwrap().clone());
         result["prefill_workspace_cached_domains"] =
             json!(crate::model::workspace::cached_domains(&self.backends));
+        result["gdn_cpu_gate_layers"] = json!(
+            self.weights
+                .layers
+                .iter()
+                .filter(|l| matches!(l.mixer, super::decoder::MixerWeights::Recurrent(_, Some(_))))
+                .count()
+        );
         result["prefill_ubatches"] = json!(self.options.prefill_ubatches);
         result["dual_prefill_groups"] = json!(self.dual_groups);
         result["stage_timing_scope"] =

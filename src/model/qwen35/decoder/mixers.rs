@@ -27,17 +27,26 @@ impl MixerWeights {
         } = *e;
         let h = c.hidden_size;
         let attended_width = match self {
-            MixerWeights::Recurrent(weights) => {
+            MixerWeights::Recurrent(weights, gates) => {
                 let gdn = c.gdn.expect("recurrent mixer dimensions");
                 let (cw, vw, hv) = (gdn.conv_width(), gdn.value_width(), gdn.value_heads());
-                let width = cw + vw + 2 * hv;
+                let width = if gates.is_some() {
+                    cw + vw
+                } else {
+                    cw + vw + 2 * hv
+                };
+                let (mixed, ab) = w.mixed[..rows * (cw + vw + 2 * hv)].split_at_mut(rows * width);
+                let x = &w.normalized[..rows * h];
                 timings.stage(Phase::Linear, "target GDN input projection", || {
-                    inputs.run(
-                        &w.normalized[..rows * h],
-                        &mut w.mixed[..rows * width],
-                        rows,
-                        &mut w.scatter,
-                    )
+                    if let Some(gates) = gates {
+                        // Preserve the caller's execution lane for the NPU projection.
+                        cpu.pool.in_place_scope(|scope| {
+                            scope.spawn(|_| gates.run(x, ab));
+                            inputs.run(x, mixed, rows, &mut w.scatter)
+                        })
+                    } else {
+                        inputs.run(x, mixed, rows, &mut w.scatter)
+                    }
                 })?;
                 for mut span in spans {
                     let LayerSeqState::Recurrent(state) = &mut *span.state else {
@@ -45,7 +54,7 @@ impl MixerWeights {
                     };
                     let first = span.rows.start;
                     let end = span.rows.end;
-                    let mixed = &w.mixed[first * width..end * width];
+                    let mixed = &mixed[first * width..end * width];
                     let (split_ms, copy_ms) = timings.stage(
                         Phase::Gdn,
                         "target GDN state",
@@ -62,7 +71,16 @@ impl MixerWeights {
                             } else {
                                 0.
                             };
-                            let input = Projected::from_merged(gdn, span.rows.len(), mixed)?;
+                            let input = if gates.is_some() {
+                                Projected::from_split(
+                                    gdn,
+                                    span.rows.len(),
+                                    mixed,
+                                    &ab[first * 2 * hv..end * 2 * hv],
+                                )?
+                            } else {
+                                Projected::from_merged(gdn, span.rows.len(), mixed)?
+                            };
                             let output = &mut w.attended[first * vw..end * vw];
                             if verify {
                                 output.copy_from_slice(state.verify(
