@@ -109,6 +109,39 @@ fn image_resolution_follows_the_checkpoint_pixel_budget() -> Result<()> {
 }
 
 #[test]
+fn image_detail_is_per_image_and_respects_the_checkpoint_limit() -> Result<()> {
+    use open_rknpu2_lm_infer::{input::message_images, vision::data_url};
+    let (dir, p) = processor()?;
+    // 故意选取不对齐的尺寸，确保三档均有不同的视觉 token 数。
+    let path = dir.path().join("detail.png");
+    image::RgbImage::new(641, 481).save(&path)?;
+    let url = data_url(&path)?;
+    let messages = [json!({"role":"user", "content":[
+        {"type":"image_url", "image_url":{"url":url, "detail":"low"}},
+        {"type":"image_url", "image_url":{"url":url, "detail":"auto"}},
+        {"type":"image_url", "image_url":{"url":url, "detail":"high"}},
+        {"type":"image_url", "image_url":{"url":url}}
+    ]})];
+    let images = message_images(&messages, Some(&p))?;
+    assert_eq!(images[0].qwen35()?.0, [1, 26, 36]); // 576 × 416
+    assert_eq!(images[1].qwen35()?.0, [1, 30, 40]); // 640 × 480
+    assert_eq!(images[2].qwen35()?.0, [1, 32, 42]); // 672 × 512
+    assert_eq!(images[1].identity, images[3].identity);
+    assert_ne!(images[0].identity, images[1].identity);
+    assert_ne!(images[1].identity, images[2].identity);
+
+    // 缩小模型上限后，high 也不能突破它。
+    let config_path = dir.path().join("preprocessor_config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
+    config["size"]["longest_edge"] = (512 * 512).into();
+    std::fs::write(config_path, serde_json::to_vec(&config)?)?;
+    let limited = ImageProcessor::load(dir.path())?.unwrap();
+    let images = message_images(&messages, Some(&limited))?;
+    assert!(images.iter().all(|image| image.tokens() <= 256));
+    Ok(())
+}
+
+#[test]
 fn jpeg_camera_orientation_precedes_resize_and_patchification() -> Result<()> {
     let (_dir, p) = processor()?;
     let image = p.prepare(include_bytes!("fixtures/vision/jpeg-orientation.jpg"))?;
@@ -215,6 +248,14 @@ fn minicpmv47_matches_pinned_pil_and_canvas_reference() -> Result<()> {
             serde_json::to_vec(&json!({"use_image_id": case["use_image_id"]}))?,
         )?;
         let processor = ImageProcessor::load(dir.path())?.unwrap();
+        for detail in ["low", "high"] {
+            let messages = [json!({"role":"user", "content":[
+                {"type":"image_url", "image_url":{"url":"data:image/png;base64,AA==", "detail":detail}}
+            ]})];
+            let error = open_rknpu2_lm_infer::input::message_images(&messages, Some(&processor))
+                .unwrap_err();
+            assert!(error.to_string().contains("detail=auto"));
+        }
         let dims: Vec<[u32; 2]> = serde_json::from_value(case["dims"].clone())?;
         let mut images = Vec::new();
         let mut grids = Vec::new();

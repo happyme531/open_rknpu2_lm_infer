@@ -34,6 +34,14 @@ impl VisionFamily {
     }
 }
 
+/// 每张图片独立选择精度，避免混合图片或并发请求改写共享配置。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageDetail {
+    Low,
+    Auto,
+    High,
+}
+
 pub const MAX_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_IMAGE_BYTES: usize = 16 * 1024 * 1024;

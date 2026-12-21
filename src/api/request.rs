@@ -167,9 +167,11 @@ pub(super) fn normalize_messages(messages: &[Value]) -> Result<Vec<Value>, ApiEr
                                     "messages",
                                 ));
                             }
-                            if part["image_url"].get("detail").is_some_and(|v| v != "auto") {
+                            if let Some(detail) = part["image_url"].get("detail")
+                                && !matches!(detail.as_str(), Some("low" | "auto" | "high"))
+                            {
                                 return Err(ApiError::invalid(
-                                    "only image detail=auto is supported",
+                                    "image_url.detail must be low, auto or high",
                                     "messages",
                                 ));
                             }
@@ -518,6 +520,31 @@ pub(super) fn parse_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_detail_accepts_only_supported_strings() {
+        let mut message = json!({"role":"user", "content":[
+            {"type":"image_url", "image_url":{"url":"data:image/png;base64,AA=="}}
+        ]});
+        for detail in ["low", "auto", "high"] {
+            message["content"][0]["image_url"]["detail"] = json!(detail);
+            let normalized = normalize_messages(std::slice::from_ref(&message)).unwrap();
+            assert_eq!(normalized[0], message);
+        }
+        for detail in [
+            json!("ultra"),
+            json!(""),
+            json!(null),
+            json!(false),
+            json!(1),
+        ] {
+            message["content"][0]["image_url"]["detail"] = detail;
+            let err = normalize_messages(std::slice::from_ref(&message)).unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(err.param.as_deref(), Some("messages"));
+            assert!(err.message.contains("image_url.detail"));
+        }
+    }
+
     #[test]
     fn image_parts_preserve_text_order_and_remote_sources_are_rejected() {
         let message = json!({"role":"user","content":[{"type":"text","text":"first"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"last"}]});

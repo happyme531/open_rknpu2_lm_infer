@@ -186,6 +186,8 @@ Use a Qwen3.5-4B model directory containing both vision and MTP weights. The fol
 
 Images are passed to the model at their original resolution unless they exceed the model's limits. Different resolutions are supported dynamically, but vision encoding may be slower if the corresponding number of vision tokens has not been tuned.
 
+For Qwen3.5 chat completions, set `image_url.detail` separately on each inline PNG or JPEG. Omit it or use `auto` to keep the default resize policy. `low` targets a maximum area of 512 × 512 pixels (about 256 visual tokens), subject to the checkpoint's pixel limits. `high` rounds both dimensions up to multiples of 32 when the pixel budget permits and otherwise uses the default policy. Already aligned images can produce the same token count as `auto`. MiniCPM-V continues to accept only `auto` or an omitted field.
+
 ### Tuning
 
 The default inference strategies do not deliver optimal performance. You can manually tune once for a specific model.
