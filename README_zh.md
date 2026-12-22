@@ -21,24 +21,24 @@
 - 🎯 **比原厂更准**：采用先进的量化算法，Qwen3-4B 和 MiniCPM5-2B 的 WikiText-2 PPL 分别比 rknn-llm W8A8 低 2.17% 和 2.28%。
 - 🔓 **完全开源**：基于自研高性能开源 RKNPU2 算子库 [`rknpu2_matmul_open`](https://github.com/happyme531/rknpu2_matmul_open/)，整个推理流程无任何原厂闭源库依赖，可随意研究/优化/添加新模型支持。
 - 📦 **混合 W4/W8 量化**：4-bit/8-bit 权重配合 8-bit 动态激活的混合量化，相比原厂W8A8量化占用内存更低。权重 mmap 按需加载，Qwen3-4B 在 4K 上下文下峰值 RSS 约 3.9 GiB。
-- 🔀 **多请求并发**：基于共享分页 KV 池的连续批处理支持分块预填充、跨请求前缀复用、按需分配的 SSM 检查点以及容量紧张时的抢占重算，可在同一个模型步内推进多个文本请求。
-- 🧠 **低内存运行 MoE**：兼容的 MoE 模型可选择专家常驻，或从磁盘流式加载打包后的专家权重，并使用逐层 NPU 缓存与预取。
-- ⚡ **投机解码**：使用 Qwen3.5 MTP 或匹配的 DFlash/DSpark 草稿模型生成候选 token，再由目标模型验证。
+- 🔀 **多请求并发**：基于共享分页 KV 池的连续批处理支持分块预填充、跨请求文本与多模态前缀复用、按需分配的 SSM 检查点以及容量紧张时的抢占重算，可在同一个模型步内推进多个并发请求。
+- 🧠 **低内存运行 MoE**：兼容的 MoE 模型可选择专家常驻，或从磁盘流式加载打包后的专家权重，并使用逐层 NPU 缓存、自适应 LES 预取。
+- ⚡ **投机解码**：使用 Qwen3.5 MTP 或匹配的 DFlash/DSpark 草稿模型生成候选 token，再由目标模型验证。支持自适应草稿长度。
 - 🧩 **开箱即用**：一个二进制同时提供 CLI、终端聊天 TUI 和 OpenAI 兼容 API，支持流式输出、thinking、function calling 和前缀缓存。
 
 ## 性能
 
 ### Qwen3.5-4B
 
-| 测试 | rknn-llm 1.3.1 | open_rknpu2_lm_infer(MTP1) | 相比原厂 SDK 性能提升 | +双 ubatch 调度 | 性能提升 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 视觉编码 448×448 (ms) | 1863 | 862.25 | +116.1% | — | — |
-| pp512 (tps) | 58.347 | 159.266 ± 0.330 | +173.0% | 178.532 ± 0.409 | +205.98% |
-| pp1024 | 57.844 | 159.215 ± 0.172 | +175.2% | 179.157 ± 0.230 | +209.72% |
-| pp3800 | 54.029 | 153.458 ± 0.126 | +184.0% | 171.250 ± 0.242 | +216.96% |
-| decode128 @512 (tps) | 5.538 | 11.453 ± 0.001 | +106.8% | 11.471 ± 0.002 | +107.14% |
-| decode128 @1024 | 5.416 | 11.409 ± 0.003 | +110.7% | 11.436 ± 0.002 | +111.16% |
-| decode128 @3800 | 4.565 | 10.661 ± 0.002 | +133.5% | 10.674 ± 0.006 | +133.83% |
+| 测试 | rknn-llm 1.3.1 | open_rknpu2_lm_infer(MTP1) | 相比原厂 SDK 性能提升 |
+| --- | ---: | ---: | ---: |
+| 视觉编码 448×448 (ms) | 1863 | 862.25 | +116.1% |
+| pp512 (tps) | 58.347 | 182.500 ± 0.204 | +212.8% |
+| pp1024 | 57.844 | 181.805 ± 0.157 | +214.3% |
+| pp3800 | 54.029 | 173.919 ± 0.131 | +221.9% |
+| decode128 @512 (tps) | 5.538 | 11.457 ± 0.001 | +106.9% |
+| decode128 @1024 | 5.416 | 10.874 ± 0.006 | +100.8% |
+| decode128 @3800 | 4.565 | 10.619 ± 0.004 | +132.6% |
 
 #### 长上下文（关闭 MTP）
 
@@ -73,16 +73,16 @@
 | 流式加载＋DSpark 3 | 33.98 | 4.92 | 44.44 | 5.74 | 5.46 / 5.88 |
 | 流式加载＋DSpark 3＋专家跳过 | 41.19 | 7.89 | 54.78 | 8.02 | 5.34 / 5.69 |
 
-### MiniCPM5-15B-A2.5B（W4A8-Mixed，DSpark 3）
+### MiniCPM5-15B-A2.5B（W4A8-Mixed，DSpark）
 
 取 [Arena-Hard-v2](https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/eval_datasets/arena-hard-v2.jsonl) 的两条编程请求（从 0 计数的第 247、222 条），短提示补一句致谢，长提示去掉 20 个空行，使套聊天模板后的输入恰好为 512 和 4096 token。
 
 | 序号 | 专家模式 | 输入 token | Prefill (tok/s) | Decode128 (tok/s) | 进程峰值 RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 1 | 全驻留 | 512 | 82.179 ± 0.443 | 15.512 ± 0.142 | 9.71 |
-| 2 | 全驻留 | 4096 | 74.251 ± 0.274 | 11.347 ± 0.022 | 9.92 |
-| 3 | 流式加载 | 512 | 41.978 ± 1.099 | 4.937 ± 0.168 | 4.70 |
-| 4 | 流式加载 | 4096 | 49.428 ± 0.186 | 4.666 ± 0.237 | 4.95 |
+| 1 | 全驻留（DSpark 7，自适应） | 512 | 95.215 ± 0.795 | 18.067 ± 0.030 | 9.66 |
+| 2 | 全驻留（DSpark 7，自适应） | 4096 | 85.462 ± 0.666 | 12.736 ± 0.005 | 9.88 |
+| 3 | 流式加载（DSpark 3） | 512 | 41.978 ± 1.099 | 4.937 ± 0.168 | 4.70 |
+| 4 | 流式加载（DSpark 3） | 4096 | 49.428 ± 0.186 | 4.666 ± 0.237 | 4.95 |
 
 <details>
 <summary>历史评测数据</summary>
@@ -130,9 +130,9 @@ Qwen3/Qwen3.5 PPL 于 2026-10-25 重测，使用 WikiText-2 raw test 的前 32 �
 |---|---|
 | qwen3 | [Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | qwen3_5 / qwen3_5_text | [Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
-| qwen3_5_moe (仅文本部分) / qwen3_5_moe_text |  |
+| qwen3_5_moe / qwen3_5_moe_text |  |
 | minicpm5_moe | [MiniCPM5-15B-A2.5B-W4A8-Mixed-QQQ-SQ-RK3588](https://huggingface.co/happyme531/MiniCPM5-15B-A2.5B-W4A8-Mixed-QQQ-SQ-RK3588) |
-| minicpmv4_7 (仅文本部分) | [MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588](https://huggingface.co/happyme531/MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588)（仅文本） |
+| minicpmv4_7 | [MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588](https://huggingface.co/happyme531/MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588)（仅文本） |
 | llama | [MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | granite | [Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588](https://huggingface.co/happyme531/Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588) |
 
@@ -204,7 +204,7 @@ echo "performance" > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor
 
 ### MoE 专家存储与预取
 
-Qwen3.5 MoE、MiniCPM-V 4.7 等模型支持两种专家存储模式：
+MoE模型支持两种专家存储模式：
 
 - **常驻**（默认）：将路由专家加载到内存。
 - **流式**：只在内存保留部分路由专家，其余专家按需从磁盘加载。大幅降低专家权重的内存需求。
@@ -219,9 +219,12 @@ EXPERT_STORE=/path/to/expert-store # 强烈建议使用m.2 pcie3.0 x4接口连�
   run --conversation --temp 0 -n 128 --stats -p '请介绍一下自己。'
 ```
 
-流式模式必须指定 `--expert-store`。首次启动会从 checkpoint 准备 NPU 打包记录，需要额外时间和磁盘空间；之后会复用匹配的专家库。已测试的 MiniCPM-V 4.7 35B-A3B checkpoint 的专家记录约占 15.2 GiB，原模型文件还需另计；实际空间取决于模型。
+流式模式必须指定 `--expert-store`。首次启动会从 checkpoint 准备 NPU 打包记录，需要额外时间和磁盘空间；之后会复用匹配的专家库。从旧版升级时，已有专家库可能会在首次启动时自动重建，重建期间需临时预留一份空间。
 
-`--expert-cache-percent` 控制缓存的路由专家百分比。默认为 `8`。增大缓存会减少读盘，提高性能，但占用更多内存。
+- `--expert-cache-percent` 控制缓存的路由专家百分比。默认为 `8`。增大缓存会减少读盘，提高性能，但占用更多内存。
+- 流式模式默认启用驻留率与权重感知的自适应 LES 预取（`--no-expert-adaptive-prefetch` 关闭，`--no-expert-prefetch` 关闭全部预取）；
+- `--expert-min-weight` 可完全跳过计算低于路由权重阈值的路由专家（默认 `0` 关闭）。开启后可以大幅度提高推理速度，但可能会明显影响推理精度。建议设置为`0.1`左右
+
 
 ### 前缀缓存
 
@@ -245,7 +248,7 @@ EXPERT_STORE=/path/to/expert-store # 强烈建议使用m.2 pcie3.0 x4接口连�
   --ctx-size 4096 --parallel 4
 ```
 
-连续批处理支持 `qwen3`、`llama`、`granite`、`qwen3_5` 和 `qwen3_5_moe` 模型的文本请求，要求 `--prefill-ubatches 1` 和 `--spec-type none`。每步可合并多个 prefill 和就绪的 decode token。准入时按共享页的实际占用，检查池能否同时容纳活跃请求的已知输入和待入槽请求的完整 prompt 或重放历史。各槽随执行进度借用 KV 页。容量紧张时，调度器释放最近入槽的请求之一，随后重放其历史，接着向同一条流输出。
+连续批处理要求 `--prefill-ubatches 1` 和 `--spec-type none`。每步可合并多个 prefill 和就绪的 decode token。准入时按共享页的实际占用，检查池能否同时容纳活跃请求的已知输入和待入槽请求的完整 prompt 或重放历史。各槽随执行进度借用 KV 页。容量紧张时，调度器释放最近入槽的请求之一，随后重放其历史，接着向同一条流输出。
 
 `--ctx-size` 限制单个请求的 prompt 与所请求生成长度之和。共享 KV 池容量默认为 `ctx-size × parallel` 向上对齐到整页。可用 `--kv-pool-tokens` 显式指定容量，取值须为页长的正整数倍。页长由 `--attention-tile` 指定，支持 128、256、512 token，默认 128。如果池容量小于上下文上限，prompt 必须至少留出一个 token 的空间。生成达到池剩余容量时，以 `finish_reason="length"` 正常结束。
 
@@ -261,7 +264,7 @@ Dense 可复用从开头连续匹配的完整 KV 页。Qwen3.5 将循环状态�
 |---|---|
 | `draft-mtp` | 包含受支持 MTP 层的 Qwen3.5 checkpoint，不需要单独的草稿目录。 |
 | `draft-dflash` | 未旋转的 Qwen3.5 目标模型和匹配的 DFlash 草稿。已验证的组合是 Qwen3.5-4B C4 与 [z-lab/Qwen3.5-4B-DFlash](https://huggingface.co/z-lab/Qwen3.5-4B-DFlash)；模型表中的 QQQ-Rot checkpoint 不兼容该草稿。 |
-| `draft-dspark` | MiniCPM-V 4.7 35B-A3B 文本目标模型和匹配的 [DSpark 草稿](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-DSpark)。 |
+| `draft-dspark` | MiniCPM-V 4.7 35B-A3B 与匹配的 [MiniCPM-V-4.7-35B-A3B-DSpark](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-DSpark)，或 MiniCPM5-15B-A2.5B 与对应的 DSpark 草稿。 |
 
 例如，用包含 MTP 权重的 Qwen3.5-4B 运行：
 
@@ -294,7 +297,9 @@ EXPERT_STORE=/path/to/expert-store
 
 MiniCPM5-15B-A2.5B 也支持 `draft-dspark`，搭配对应的 MiniCPM5-15B-A2.5B-DSpark 草稿。常驻和流式专家模式均可使用，每轮最多提议 7 个 token。
 
-`--spec-draft-n-max` 设置每轮最多提议的 token 数（默认 3，设为 0 关闭投机解码）。MTP 和 DFlash 最多为 7，DSpark 最多为 15；该值还必须小于 `--ubatch-size`，并符合草稿 checkpoint 的限制。`--spec-draft-model` 也可写作 `--model-draft` 或 `-md`。`--spec-draft-p-min` 可截断低置信度提议；`--spec-draft-sampling` 可选 `greedy`（默认）或 `probabilistic` 草稿采样。`run --stats` 输出提议数、接受数及草稿和验证耗时。
+`--spec-draft-n-max` 设置每轮最多提议的 token 数（默认 3，设为 0 关闭投机解码）。MTP 和 DFlash 最多为 7，DSpark 最多为 15；该值还必须小于 `--ubatch-size`，并符合草稿 checkpoint 的限制。`--spec-draft-model` 也可写作 `--model-draft` 或 `-md`。
+无损自适应草稿长度与步内置信度截断默认开启（`--no-spec-adaptive` 关闭，可通过 `--spec-adaptive-min`、`--spec-adaptive-row-cost`、`--spec-adaptive-p-surv-min` 调节）。
+`--spec-draft-p-min` 可截断低置信度提议；`--spec-draft-sampling` 可选 `greedy`（默认）或 `probabilistic` 草稿采样。`run --stats` 输出提议数、接受数及草稿和验证耗时。
 
 ### 双 ubatch prefill 调度
 
@@ -304,7 +309,7 @@ MiniCPM5-15B-A2.5B 也支持 `draft-dspark`，搭配对应的 MiniCPM5-15B-A2.5B
 ./bin/open_rknpu2_lm_infer --model MODEL --ubatch-size 128 --prefill-ubatches 2 bench -p 4096 -n 0
 ```
 
-开启后可以显著提升 prefill 速度，但会增加额外的激活值和内部缓冲区内存占用（典型 ~1.5 GB），因此默认不启用。Qwen3.5 MoE、MiniCPM-V 4.7 和 Ling 要求 `--prefill-ubatches 1`。
+开启后可以显著提升 prefill 速度，但会增加额外的激活值和内部缓冲区内存占用（典型 ~1.5 GB），因此默认不启用。MoE 模型目前不支持。
 
 ### 硬件加速的 int8 权重压缩
 
@@ -317,10 +322,10 @@ MiniCPM5-15B-A2.5B 也支持 `draft-dspark`，搭配对应的 MiniCPM5-15B-A2.5B
                  │
    Engine ── 专用推理线程 · 请求队列 · 采样 · 前缀 KV 复用
                  │
-   LanguageModel ── Dense / Qwen3.5 / Qwen3.5 MoE / MiniCPM-V 4.7 / Ling*
+   LanguageModel ── Dense / Qwen3.5 / Qwen3.5 MoE / MiniCPM5 MoE / MiniCPM-V 4.7 / Ling*
         │                         │
    CPU (Rust + C++)          NPU (rk_npu_matmul, C ABI)
-   Norm · RoPE · Conv · GDN   W4A8/W8A8 Linear · MoE · Attention · ViT · GDN
+   Norm · RoPE · Conv · GDN   W4A8/W8A8 Linear · MoE · Attention · ViT/SigLIP · GDN
                                   │
                          开源 RKNPU2 内核驱动
 ```

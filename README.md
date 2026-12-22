@@ -21,24 +21,24 @@
 - 🎯 **Better accuracy than the vendor SDK**: Advanced quantization algorithms reduce WikiText-2 perplexity by 2.17% for Qwen3-4B and 2.28% for MiniCPM5-2B compared with rknn-llm W8A8.
 - 🔓 **Fully open source**: Built on our high-performance, open-source RKNPU2 operator library, [`rknpu2_matmul_open`](https://github.com/happyme531/rknpu2_matmul_open/). The entire inference pipeline runs without proprietary vendor libraries, so you can study it, optimize it, and add support for new models.
 - 📦 **Mixed W4/W8 quantization**: A mix of 4-bit and 8-bit weights with dynamic 8-bit activations uses less memory than the vendor's W8A8 quantization. Weights are loaded on demand through mmap; Qwen3-4B reaches a peak RSS of approximately 3.9 GiB with a 4K context.
-- 🔀 **Multi-request concurrency**: Continuous batching with a shared paged KV pool, cross-request prefix reuse, lazy SSM checkpoints, and preemption/recompute lets the server combine work from concurrent text requests in one model step.
-- 🧠 **MoE with lower memory use**: Compatible MoE models can keep experts resident or stream packed expert weights from disk, with per-layer NPU caching and prefetching.
-- ⚡ **Speculative decoding**: Generate candidate tokens with Qwen3.5 MTP or a matching DFlash/DSpark draft model, then verify them with the target model.
+- 🔀 **Multi-request concurrency**: Continuous batching with a shared paged KV pool supports chunked prefill, cross-request text and multimodal prefix reuse, lazy SSM checkpoints, and preemption/recompute, advancing multiple concurrent requests in one model step.
+- 🧠 **MoE with lower memory use**: Compatible MoE models can keep experts resident or stream packed expert weights from disk, with per-layer NPU caching and adaptive LES prefetching.
+- ⚡ **Speculative decoding**: Generate candidate tokens with Qwen3.5 MTP or a matching DFlash/DSpark draft model, then verify them with the target model, with adaptive draft length.
 - 🧩 **Ready to use**: A single binary provides a CLI, a terminal chat TUI, and an OpenAI-compatible API, with support for streaming, thinking, function calling, and prefix caching.
 
 ## Performance
 
 ### Qwen3.5-4B
 
-| Test | rknn-llm 1.3.1 | open_rknpu2_lm_infer (MTP1) | Speedup over vendor SDK | +Dual ubatch scheduling | Speedup over vendor SDK |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Vision encoding 448×448 (ms) | 1863 | 862.25 | +116.1% | — | — |
-| pp512 (tps) | 58.347 | 159.266 ± 0.330 | +173.0% | 178.532 ± 0.409 | +205.98% |
-| pp1024 | 57.844 | 159.215 ± 0.172 | +175.2% | 179.157 ± 0.230 | +209.72% |
-| pp3800 | 54.029 | 153.458 ± 0.126 | +184.0% | 171.250 ± 0.242 | +216.96% |
-| decode128 @512 (tps) | 5.538 | 11.453 ± 0.001 | +106.8% | 11.471 ± 0.002 | +107.14% |
-| decode128 @1024 | 5.416 | 11.409 ± 0.003 | +110.7% | 11.436 ± 0.002 | +111.16% |
-| decode128 @3800 | 4.565 | 10.661 ± 0.002 | +133.5% | 10.674 ± 0.006 | +133.83% |
+| Test | rknn-llm 1.3.1 | open_rknpu2_lm_infer (MTP1) | Speedup over vendor SDK |
+| --- | ---: | ---: | ---: |
+| Vision encoding 448×448 (ms) | 1863 | 862.25 | +116.1% |
+| pp512 (tps) | 58.347 | 182.500 ± 0.204 | +212.8% |
+| pp1024 | 57.844 | 181.805 ± 0.157 | +214.3% |
+| pp3800 | 54.029 | 173.919 ± 0.131 | +221.9% |
+| decode128 @512 (tps) | 5.538 | 11.457 ± 0.001 | +106.9% |
+| decode128 @1024 | 5.416 | 10.874 ± 0.006 | +100.8% |
+| decode128 @3800 | 4.565 | 10.619 ± 0.004 | +132.6% |
 
 #### Long Context (MTP Disabled)
 
@@ -73,16 +73,16 @@ Measured with two complete coding requests from Arena-Hard-v2, containing 498 an
 | Streaming + DSpark 3 | 33.98 | 4.92 | 44.44 | 5.74 | 5.46 / 5.88 |
 | Streaming + DSpark 3 + expert skipping | 41.19 | 7.89 | 54.78 | 8.02 | 5.34 / 5.69 |
 
-### MiniCPM5-15B-A2.5B (W4A8-Mixed, DSpark 3)
+### MiniCPM5-15B-A2.5B (W4A8-Mixed, DSpark)
 
 The benchmark uses two coding requests (zero-based rows 247 and 222). A thank-you was added to the short prompt, and 20 blank lines were removed from the long prompt, yielding exactly 512 and 4096 tokens after applying the chat template. [Arena-Hard-v2](https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/eval_datasets/arena-hard-v2.jsonl)
 
 | No. | Expert mode | Prompt tokens | Prefill (tok/s) | Decode128 (tok/s) | Peak process RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 1 | Fully resident | 512 | 82.179 ± 0.443 | 15.512 ± 0.142 | 9.71 |
-| 2 | Fully resident | 4096 | 74.251 ± 0.274 | 11.347 ± 0.022 | 9.92 |
-| 3 | Streaming | 512 | 41.978 ± 1.099 | 4.937 ± 0.168 | 4.70 |
-| 4 | Streaming | 4096 | 49.428 ± 0.186 | 4.666 ± 0.237 | 4.95 |
+| 1 | Fully resident (DSpark 7, adaptive) | 512 | 95.215 ± 0.795 | 18.067 ± 0.030 | 9.66 |
+| 2 | Fully resident (DSpark 7, adaptive) | 4096 | 85.462 ± 0.666 | 12.736 ± 0.005 | 9.88 |
+| 3 | Streaming (DSpark 3) | 512 | 41.978 ± 1.099 | 4.937 ± 0.168 | 4.70 |
+| 4 | Streaming (DSpark 3) | 4096 | 49.428 ± 0.186 | 4.666 ± 0.237 | 4.95 |
 
 <details>
 <summary>Historical benchmark results</summary>
@@ -130,9 +130,9 @@ Qwen3/Qwen3.5 PPL was remeasured on 2026-10-25 using the first 32 independent 51
 |---|---|
 | qwen3 | [Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | qwen3_5 / qwen3_5_text | [Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/Qwen3.5-4B-W4A8-Mixed-QQQ-Rot-RK3588) |
-| qwen3_5_moe (text component only) / qwen3_5_moe_text |  |
+| qwen3_5_moe / qwen3_5_moe_text |  |
 | minicpm5_moe | [MiniCPM5-15B-A2.5B-W4A8-Mixed-QQQ-SQ-RK3588](https://huggingface.co/happyme531/MiniCPM5-15B-A2.5B-W4A8-Mixed-QQQ-SQ-RK3588) |
-| minicpmv4_7 (text component only) | [MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588](https://huggingface.co/happyme531/MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588) (text only) |
+| minicpmv4_7 | [MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588](https://huggingface.co/happyme531/MiniCPM-V-4.7-35B-A3B-QQQ-W4A8-Mixed-CT-RK3588) (text only) |
 | llama | [MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588](https://huggingface.co/happyme531/MiniCPM5-2B-W4A8-Mixed-QQQ-Rot-RK3588) |
 | granite | [Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588](https://huggingface.co/happyme531/Granite-4.2-3B-W4A8-Mixed-QQQ-SQ-RK3588) |
 
@@ -207,7 +207,7 @@ Use the same `--tune-cache PATH` for tuning and inference. Without an explicit p
 
 ### MoE Expert Storage and Prefetching
 
-Models such as Qwen3.5 MoE and MiniCPM-V 4.7 support two expert storage modes:
+MoE models support two expert storage modes:
 
 - **Resident** (default): Load routed experts into memory.
 - **Streaming**: Keep only some routed experts in memory and load the others from disk on demand, substantially reducing memory use for expert weights.
@@ -222,9 +222,11 @@ EXPERT_STORE=/path/to/expert-store # A fast drive connected via M.2 PCIe 3.0 x4 
   run --conversation --temp 0 -n 128 --stats -p 'Please introduce yourself.'
 ```
 
-Streaming mode requires `--expert-store`. The first startup prepares packed NPU records from the checkpoint, requiring extra time and disk space; subsequent runs reuse a matching expert store. Expert records for the tested MiniCPM-V 4.7 35B-A3B checkpoint occupy approximately 15.2 GiB, in addition to the original model files. Actual disk use depends on the model.
+Streaming mode requires `--expert-store`. The first startup prepares packed NPU records from the checkpoint, requiring extra time and disk space; subsequent runs reuse a matching expert store. When upgrading from an older version, an existing expert store may be automatically rebuilt on first startup, temporarily requiring extra space for a second copy during rebuild.
 
-`--expert-cache-percent` controls the percentage of routed experts to cache and defaults to `8`. A larger cache reduces disk reads and improves performance at the cost of more memory.
+- `--expert-cache-percent` controls the percentage of routed experts to cache and defaults to `8`. A larger cache reduces disk reads and improves performance at the cost of more memory.
+- Streaming mode enables residency- and weight-aware adaptive LES prefetching by default (disable with `--no-expert-adaptive-prefetch`, or disable all prefetching with `--no-expert-prefetch`).
+- `--expert-min-weight` skips computing routed experts whose routing weight falls below the threshold (default `0`, disabled). Enabling it can substantially improve inference speed at the cost of noticeable accuracy degradation; a value around `0.1` is recommended.
 
 ### Prefix Caching
 
@@ -248,7 +250,7 @@ You can combine the same options with `--tune-cache` to pre-tune the reachable b
   --ctx-size 4096 --parallel 4
 ```
 
-Continuous batching supports text requests for `qwen3`, `llama`, `granite`, `qwen3_5`, and `qwen3_5_moe` models. It requires `--prefill-ubatches 1` and `--spec-type none`. Each step can combine multiple prefills with ready decode tokens. Admission checks that the full prompt or replay history fits alongside the known inputs of active requests, accounting for shared pages. Slots draw KV pages as they advance. Under pressure, the scheduler releases a recently admitted sequence and later replays its history to continue the same output stream.
+Continuous batching requires `--prefill-ubatches 1` and `--spec-type none`. Each step can combine multiple prefills with ready decode tokens. Admission checks that the full prompt or replay history fits alongside the known inputs of active requests, accounting for shared pages. Slots draw KV pages as they advance. Under pressure, the scheduler releases a recently admitted sequence and later replays its history to continue the same output stream.
 
 `--ctx-size` limits each request's prompt plus requested completion. The shared pool defaults to `ctx-size × parallel`, rounded up to a whole page. Set `--kv-pool-tokens` to a positive multiple of `--attention-tile` (128, 256 or 512 tokens, default 128) to change its capacity. For a pool smaller than the context limit, the prompt must leave room for at least one more token. The completion is capped at the remaining pool capacity and reports `finish_reason="length"` when it reaches that limit.
 
@@ -264,7 +266,7 @@ Speculative decoding is disabled by default. Select a compatible target model an
 |---|---|
 | `draft-mtp` | A Qwen3.5 checkpoint containing supported MTP layers; no separate draft directory is needed. |
 | `draft-dflash` | An unrotated Qwen3.5 target model and a matching DFlash draft. The validated pairing is Qwen3.5-4B C4 with [z-lab/Qwen3.5-4B-DFlash](https://huggingface.co/z-lab/Qwen3.5-4B-DFlash); the QQQ-Rot checkpoint in the model table is incompatible with this draft. |
-| `draft-dspark` | A MiniCPM-V 4.7 35B-A3B text target model and the matching [DSpark draft](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-DSpark). |
+| `draft-dspark` | MiniCPM-V 4.7 35B-A3B with the matching [MiniCPM-V-4.7-35B-A3B-DSpark](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-DSpark), or MiniCPM5-15B-A2.5B with its matching DSpark draft. |
 
 For example, with a Qwen3.5-4B checkpoint containing MTP weights:
 
@@ -297,7 +299,9 @@ EXPERT_STORE=/path/to/expert-store
 
 MiniCPM5-15B-A2.5B also supports `draft-dspark` with its matching MiniCPM5-15B-A2.5B-DSpark checkpoint. The draft supports up to 7 proposals per round with either resident or streamed experts.
 
-`--spec-draft-n-max` sets the maximum number of proposed tokens per round (default: 3; set to 0 to disable speculative decoding). MTP and DFlash support up to 7, and DSpark up to 15; the value must also be smaller than `--ubatch-size` and comply with the draft checkpoint's limits. `--spec-draft-model` also accepts the aliases `--model-draft` and `-md`. Use `--spec-draft-p-min` to truncate low-confidence proposals, and `--spec-draft-sampling` to select `greedy` (default) or `probabilistic` draft sampling. `run --stats` reports proposed and accepted token counts, along with draft and verification times.
+`--spec-draft-n-max` sets the maximum number of proposed tokens per round (default: 3; set to 0 to disable speculative decoding). MTP and DFlash support up to 7, and DSpark up to 15; the value must also be smaller than `--ubatch-size` and comply with the draft checkpoint's limits. `--spec-draft-model` also accepts the aliases `--model-draft` and `-md`.
+Lossless adaptive draft length and intra-step confidence truncation are enabled by default (disable with `--no-spec-adaptive`, and tune via `--spec-adaptive-min`, `--spec-adaptive-row-cost`, and `--spec-adaptive-p-surv-min`).
+Use `--spec-draft-p-min` to truncate low-confidence proposals, and `--spec-draft-sampling` to select `greedy` (default) or `probabilistic` draft sampling. `run --stats` reports proposed and accepted token counts, along with draft and verification times.
 
 ### Dual Ubatch Prefill Scheduling
 
@@ -307,7 +311,7 @@ Use `--prefill-ubatches 2` to overlap two physical ubatches from the same prompt
 ./bin/open_rknpu2_lm_infer --model MODEL --ubatch-size 128 --prefill-ubatches 2 bench -p 4096 -n 0
 ```
 
-This can significantly improve prefill speed, but requires additional memory for activations and internal buffers (typically ~1.5 GB), so it is disabled by default. Qwen3.5 MoE, MiniCPM-V 4.7, and Ling require `--prefill-ubatches 1`.
+This can significantly improve prefill speed, but requires additional memory for activations and internal buffers (typically ~1.5 GB), so it is disabled by default. MoE models are not currently supported.
 
 ### Hardware-Accelerated INT8 Weight Compression
 
@@ -320,10 +324,10 @@ Use `--compress-w8a8` to enable lossless compression of W8A8 linear-layer weight
                  │
    Engine ── Dedicated inference thread · Request queue · Sampling · Prefix KV reuse
                  │
-   LanguageModel ── Dense / Qwen3.5 / Qwen3.5 MoE / MiniCPM-V 4.7 / Ling*
+   LanguageModel ── Dense / Qwen3.5 / Qwen3.5 MoE / MiniCPM5 MoE / MiniCPM-V 4.7 / Ling*
         │                         │
    CPU (Rust + C++)          NPU (rk_npu_matmul, C ABI)
-   Norm · RoPE · Conv · GDN   W4A8/W8A8 Linear · MoE · Attention · ViT · GDN
+   Norm · RoPE · Conv · GDN   W4A8/W8A8 Linear · MoE · Attention · ViT/SigLIP · GDN
                                   │
                          Open-source RKNPU2 kernel driver
 ```
