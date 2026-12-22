@@ -42,12 +42,12 @@ impl Processor {
         detail: ImageDetail,
     ) -> Result<PreparedImage> {
         let (sw, sh) = decoded.dimensions();
-        // 每个视觉 token 对应 32×32 像素。low 复用原等比缩放，限制为约 256 个 token。
+        // Each visual token covers 32×32 pixels. Low detail targets about 256 tokens.
         let max = match detail {
             ImageDetail::Low => (512 * 512).clamp(self.min_pixels, self.max_pixels),
-            _ => self.max_pixels,
+            ImageDetail::Auto | ImageDetail::High => self.max_pixels,
         };
-        let (height, width) = smart_resize(sh as usize, sw as usize, self.min_pixels, max, detail)?;
+        let (height, width) = smart_resize(sh as usize, sw as usize, self.min_pixels, max)?;
         let rgb = super::resize::bicubic(decoded, width as u32, height as u32);
         let (gh, gw) = (height / 16, width / 16);
         let mut patches = Vec::with_capacity(gh * gw * 1536);
@@ -121,24 +121,11 @@ pub(super) fn expand_image(
     Ok(pos + h.max(w))
 }
 
-fn smart_resize(
-    h: usize,
-    w: usize,
-    min: usize,
-    max: usize,
-    detail: ImageDetail,
-) -> Result<(usize, usize)> {
+fn smart_resize(h: usize, w: usize, min: usize, max: usize) -> Result<(usize, usize)> {
     ensure!(
         h > 0 && w > 0 && h.max(w) as f64 / h.min(w) as f64 <= 200.0,
         "invalid image aspect ratio (maximum 200)"
     );
-    // high 优先向上对齐，避免细字因向下取整而丢失。超出模型预算时沿用原缩放策略。
-    if detail == ImageDetail::High && h * w >= min {
-        let (rh, rw) = (h.next_multiple_of(32), w.next_multiple_of(32));
-        if rh * rw <= max {
-            return Ok((rh, rw));
-        }
-    }
     let f = 32.0;
     let (mut rh, mut rw) = (
         (h as f64 / f).round_ties_even() as usize * 32,

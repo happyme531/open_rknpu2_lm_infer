@@ -34,7 +34,7 @@ impl VisionFamily {
     }
 }
 
-/// 每张图片独立选择精度，避免混合图片或并发请求改写共享配置。
+/// Per-image resize policy. The shared processor configuration stays unchanged.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageDetail {
     Low,

@@ -112,7 +112,7 @@ fn image_resolution_follows_the_checkpoint_pixel_budget() -> Result<()> {
 fn image_detail_is_per_image_and_respects_the_checkpoint_limit() -> Result<()> {
     use open_rknpu2_lm_infer::{input::message_images, vision::data_url};
     let (dir, p) = processor()?;
-    // 故意选取不对齐的尺寸，确保三档均有不同的视觉 token 数。
+    // Unaligned dimensions catch accidental upscaling of high-detail images.
     let path = dir.path().join("detail.png");
     image::RgbImage::new(641, 481).save(&path)?;
     let url = data_url(&path)?;
@@ -125,12 +125,16 @@ fn image_detail_is_per_image_and_respects_the_checkpoint_limit() -> Result<()> {
     let images = message_images(&messages, Some(&p))?;
     assert_eq!(images[0].qwen35()?.0, [1, 26, 36]); // 576 × 416
     assert_eq!(images[1].qwen35()?.0, [1, 30, 40]); // 640 × 480
-    assert_eq!(images[2].qwen35()?.0, [1, 32, 42]); // 672 × 512
-    assert_eq!(images[1].identity, images[3].identity);
+    assert_eq!(images[0].tokens(), 234);
+    assert_eq!(images[1].tokens(), 300);
+    // High and omitted detail must match auto in geometry and processed pixels.
+    for image in &images[2..] {
+        assert_eq!(image.qwen35()?.0, images[1].qwen35()?.0);
+        assert_eq!(image.identity, images[1].identity);
+    }
     assert_ne!(images[0].identity, images[1].identity);
-    assert_ne!(images[1].identity, images[2].identity);
 
-    // 缩小模型上限后，high 也不能突破它。
+    // All detail levels must respect a smaller checkpoint pixel budget.
     let config_path = dir.path().join("preprocessor_config.json");
     let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
     config["size"]["longest_edge"] = (512 * 512).into();

@@ -102,7 +102,7 @@ impl ImageProcessor {
         url: &str,
         detail: ImageDetail,
     ) -> Result<(PreparedImage, usize)> {
-        // MiniCPM-V 使用自己的切片策略，显式拒绝未实现的精度，避免静默忽略。
+        // MiniCPM-V uses its own slicing policy and only supports auto.
         #[cfg(feature = "model-minicpmv47")]
         if matches!(self.layout, VisionLayout::MiniCpmV47(_)) && detail != ImageDetail::Auto {
             anyhow::bail!("MiniCPM-V only supports image detail=auto");

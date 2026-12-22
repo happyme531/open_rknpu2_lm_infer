@@ -150,7 +150,7 @@ pub fn message_images(
                         let url = part["image_url"]["url"]
                             .as_str()
                             .context("image_url needs a URL string")?;
-                        // 接口已校验取值，未指定精度的请求和本地输入保持原来的缩放方式。
+                        // The API validates detail. Missing values keep the default resize policy.
                         let detail = match part["image_url"]["detail"].as_str() {
                             Some("low") => ImageDetail::Low,
                             Some("high") => ImageDetail::High,
