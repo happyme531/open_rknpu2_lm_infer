@@ -55,16 +55,17 @@ impl Qkv<'_> {
         let rotary = c.rope.rotary_dim();
         let values = &mut cache.values[rows.start * rotary..rows.end * rotary];
         let keys = &mut cache.positions[rows];
-        let apply = |(row, query, gate, key, value, angles, cached, &position): (
-            &[f32],
-            &mut [f32],
-            &mut [f32],
-            &mut [f32],
-            &mut [f32],
-            &mut [f32],
-            &mut Option<[usize; 3]>,
-            &[usize; 3],
-        )|
+        type PrepareRow<'a> = (
+            &'a [f32],
+            &'a mut [f32],
+            &'a mut [f32],
+            &'a mut [f32],
+            &'a mut [f32],
+            &'a mut [f32],
+            &'a mut Option<[usize; 3]>,
+            &'a [usize; 3],
+        );
+        let apply = |(row, query, gate, key, value, angles, cached, &position): PrepareRow<'_>|
          -> Result<()> {
             split_query_gate(
                 &row[..2 * q],
