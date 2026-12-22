@@ -34,6 +34,14 @@ impl VisionFamily {
     }
 }
 
+/// Per-image resize policy. The shared processor configuration stays unchanged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageDetail {
+    Low,
+    Auto,
+    High,
+}
+
 pub const MAX_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_IMAGE_BYTES: usize = 16 * 1024 * 1024;

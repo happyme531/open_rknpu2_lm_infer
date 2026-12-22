@@ -4,7 +4,9 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde_json::Value;
 use std::{io::Cursor, path::Path};
 
-use super::{ImageProcessor, MAX_IMAGE_BYTES, PreparedImage, VisionFamily, VisionLayout};
+use super::{
+    ImageDetail, ImageProcessor, MAX_IMAGE_BYTES, PreparedImage, VisionFamily, VisionLayout,
+};
 
 impl ImageProcessor {
     pub fn load(path: &Path) -> Result<Option<Self>> {
@@ -93,11 +95,25 @@ impl ImageProcessor {
     }
 
     pub fn prepare_url(&self, url: &str) -> Result<(PreparedImage, usize)> {
+        self.prepare_url_with_detail(url, ImageDetail::Auto)
+    }
+    pub(crate) fn prepare_url_with_detail(
+        &self,
+        url: &str,
+        detail: ImageDetail,
+    ) -> Result<(PreparedImage, usize)> {
+        // MiniCPM-V uses its own slicing policy and only supports auto.
+        #[cfg(feature = "model-minicpmv47")]
+        if matches!(self.layout, VisionLayout::MiniCpmV47(_)) && detail != ImageDetail::Auto {
+            anyhow::bail!("MiniCPM-V only supports image detail=auto");
+        }
         let bytes = decode_data_url(url)?;
-        let len = bytes.len();
-        Ok((self.prepare(&bytes)?, len))
+        Ok((self.prepare_with_detail(&bytes, detail)?, bytes.len()))
     }
     pub fn prepare(&self, bytes: &[u8]) -> Result<PreparedImage> {
+        self.prepare_with_detail(bytes, ImageDetail::Auto)
+    }
+    fn prepare_with_detail(&self, bytes: &[u8], detail: ImageDetail) -> Result<PreparedImage> {
         ensure!(
             bytes.len() <= MAX_IMAGE_BYTES,
             "image exceeds 8 MiB encoded limit"
@@ -118,7 +134,7 @@ impl ImageProcessor {
         decoded.apply_orientation(orientation);
         let decoded = decoded.to_rgb8();
         match &self.layout {
-            VisionLayout::Qwen35(p) => p.prepare(decoded, self.mean, self.std),
+            VisionLayout::Qwen35(p) => p.prepare(decoded, self.mean, self.std, detail),
             #[cfg(feature = "model-minicpmv47")]
             VisionLayout::MiniCpmV47(p) => p.prepare(decoded, self.mean, self.std),
         }

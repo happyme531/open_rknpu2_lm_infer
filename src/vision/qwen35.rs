@@ -1,5 +1,5 @@
 //! Qwen3.5 spatial patches and image-token positions.
-use super::{ImageProcessor, PreparedImage, PreparedImageData};
+use super::{ImageDetail, ImageProcessor, PreparedImage, PreparedImageData};
 use crate::input::{PreparedInput, VisualSpan};
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
@@ -39,10 +39,15 @@ impl Processor {
         decoded: RgbImage,
         mean: [f32; 3],
         std: [f32; 3],
+        detail: ImageDetail,
     ) -> Result<PreparedImage> {
         let (sw, sh) = decoded.dimensions();
-        let (height, width) =
-            smart_resize(sh as usize, sw as usize, self.min_pixels, self.max_pixels)?;
+        // Each visual token covers 32×32 pixels. Low detail targets about 256 tokens.
+        let max = match detail {
+            ImageDetail::Low => (512 * 512).clamp(self.min_pixels, self.max_pixels),
+            ImageDetail::Auto | ImageDetail::High => self.max_pixels,
+        };
+        let (height, width) = smart_resize(sh as usize, sw as usize, self.min_pixels, max)?;
         let rgb = super::resize::bicubic(decoded, width as u32, height as u32);
         let (gh, gw) = (height / 16, width / 16);
         let mut patches = Vec::with_capacity(gh * gw * 1536);

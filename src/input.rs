@@ -1,6 +1,6 @@
 //! Prepared multimodal input. KV rows, RoPE coordinates and image identities
 //! are distinct; NPU batch padding is never represented here.
-use crate::vision::{ImageProcessor, MAX_IMAGES, PreparedImage};
+use crate::vision::{ImageDetail, ImageProcessor, MAX_IMAGES, PreparedImage};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::sync::Arc;
@@ -150,7 +150,13 @@ pub fn message_images(
                         let url = part["image_url"]["url"]
                             .as_str()
                             .context("image_url needs a URL string")?;
-                        let (image, size) = processor.prepare_url(url)?;
+                        // The API validates detail. Missing values keep the default resize policy.
+                        let detail = match part["image_url"]["detail"].as_str() {
+                            Some("low") => ImageDetail::Low,
+                            Some("high") => ImageDetail::High,
+                            _ => ImageDetail::Auto,
+                        };
+                        let (image, size) = processor.prepare_url_with_detail(url, detail)?;
                         bytes += size;
                         ensure!(
                             bytes <= crate::vision::processor_limit(),
